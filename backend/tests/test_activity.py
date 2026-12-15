@@ -1,0 +1,98 @@
+import numpy as np
+from PIL import Image
+
+from src.activity import Window, classify_camera, load_gray, static_windows
+from src.config import Settings
+from src.video_processor import VideoProcessor
+from tests import synthetic
+
+FPS = 2.0
+
+
+def _run(tmp_path, n, events=None, noise=0, s=None):
+    s = s or Settings(groq_api_key="x", jina_api_key="x", data_dir=tmp_path)
+    frames = synthetic.make_frames(tmp_path / "f", n, events=events, noise=noise, fps=FPS)
+    times = [t for t, _ in frames]
+    grays = [load_gray(p) for _, p in frames]
+    return static_windows(times, grays, n / FPS, s), times, grays
+
+
+def test_load_gray_shape(tmp_path):
+    frames = synthetic.make_frames(tmp_path, 1)
+    g = load_gray(frames[0][1])
+    assert g.shape == (90, 160) and g.dtype == np.float32
+
+
+def test_cat_on_sill_is_detected(tmp_path):
+    ev = [(12.0, synthetic.ellipse((400, 300, 445, 330)), 13.0)]
+    wins, _, _ = _run(tmp_path, 60, ev)
+    real = [w for w in wins if not w.context]
+    assert len(real) == 1
+    assert real[0].start <= 12.0 and real[0].end >= 13.0
+    assert 12.0 <= real[0].peak <= 13.0
+
+
+def test_door_ajar_detected(tmp_path):
+    ev = [(20.0, synthetic.rect((600, 80, 625, 340)))]
+    wins, _, _ = _run(tmp_path, 60, ev)
+    real = [w for w in wins if not w.context]
+    assert real and 18.5 <= real[0].start <= 20.0
+
+
+def test_ir_noise_not_active(tmp_path):
+    wins, _, _ = _run(tmp_path, 60, noise=12)
+    assert [w for w in wins if not w.context] == []
+
+
+def test_no_motion_gives_only_context_windows(tmp_path):
+    wins, _, _ = _run(tmp_path, 300)
+    assert all(w.context for w in wins)
+    assert [round(w.start) for w in wins] == [0, 60, 120]
+    assert all(w.start == w.end == w.peak and w.activity == 0.0 for w in wins)
+
+
+def test_long_activity_split_into_8s_pieces(tmp_path):
+    ev = [(5.0 + i * 0.5, synthetic.rect((50 + 15 * i, 100, 110 + 15 * i, 200)), 5.5 + i * 0.5) for i in range(40)]
+    wins, _, _ = _run(tmp_path, 60, ev)
+    real = sorted((w for w in wins if not w.context), key=lambda w: w.start)
+    assert len(real) >= 3
+    assert all(w.end - w.start <= 8.0 + 1e-6 for w in real)
+    for a, b in zip(real, real[1:]):
+        assert abs(a.end - b.start) < 1e-6
+    assert real[0].start <= 5.0 and real[-1].end >= 24.5
+
+
+def test_single_frame_clip(tmp_path):
+    s = Settings(groq_api_key="x", jina_api_key="x", data_dir=tmp_path)
+    frames = synthetic.make_frames(tmp_path / "f", 1)
+    wins = static_windows([0.0], [load_gray(frames[0][1])], 0.4, s)
+    assert wins == [Window(0.0, 0.0, 0.0, 0.0, context=True)]
+
+
+def test_windows_clamped_to_duration(tmp_path):
+    ev = [(0.0, synthetic.rect((100, 100, 300, 300)), 0.5), (29.0, synthetic.rect((100, 100, 300, 300)))]
+    wins, _, _ = _run(tmp_path, 60, ev)
+    for w in wins:
+        assert 0.0 <= w.start <= w.end <= 30.0
+
+
+def test_classify_static_vs_moving(tmp_path):
+    ev = [(5.0, synthetic.ellipse((400, 300, 445, 330)), 6.0)]
+    _, _, grays = _run(tmp_path, 30, ev)
+    assert classify_camera(grays, 25) == "static"
+
+    base = synthetic.textured_background()
+    moving = []
+    for i in range(20):
+        p = tmp_path / f"m{i}.jpg"
+        Image.fromarray(np.roll(base, 20 * i, axis=1)).save(p, quality=95)
+        moving.append(load_gray(str(p)))
+    assert classify_camera(moving, 25) == "moving"
+
+
+def test_make_video_smoke(tmp_path):
+    s = Settings(groq_api_key="x", jina_api_key="x", data_dir=tmp_path)
+    video = synthetic.make_video(tmp_path, 8, size=(320, 180))
+    frames = VideoProcessor(s).extract_frames(video, tmp_path / "out")
+    assert len(frames) >= 7
+    assert frames[0][0] == 0.0
