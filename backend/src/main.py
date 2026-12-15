@@ -196,13 +196,14 @@ def job_status(video_id: str, queue=Depends(job_queue_dep)):
     )
 
 
-def _job_stats(queue, video_id: str) -> dict:
-    """Job stats, or {} when missing or Redis is unavailable (search must still work)."""
+def _job_info(queue, video_id: str) -> tuple[str | None, dict]:
+    """(status, stats) of the indexing job; (None, {}) when missing or Redis is unavailable."""
     try:
-        return (queue.get_job_status(video_id) or {}).get("stats") or {}
+        data = queue.get_job_status(video_id) or {}
     except (redis.RedisError, JobQueueError) as exc:
         logger.warning("Could not read job stats: {}", exc)
-        return {}
+        return None, {}
+    return data.get("status"), data.get("stats") or {}
 
 
 def _number(value) -> float | None:
@@ -225,7 +226,7 @@ def search(
     if db.count(video_id) == 0:
         raise HTTPException(404, "Video not found or not indexed yet")
     mode = request.mode or ("verify" if settings.enable_verification else "rerank")
-    stats = _job_stats(queue, video_id)
+    job_status, stats = _job_info(queue, video_id)
     duration = _number(stats.get("duration"))
     indexed_until = _number(stats.get("indexed_until"))
     truncated = (
@@ -268,7 +269,8 @@ def search(
         results=results,
         total_results=len(results),
     )
-    if not outcome.degraded:
+    # Only a fully indexed video has a final answer; mid-indexing answers are partial.
+    if not outcome.degraded and job_status == "completed":
         cache.put(
             video_id, mode, request.top_k, request.query, response.model_dump(mode="json"), settings.answer_cache_ttl
         )

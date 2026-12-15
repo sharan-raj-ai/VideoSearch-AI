@@ -1,3 +1,5 @@
+import json
+
 import fakeredis
 import pytest
 import redis
@@ -191,6 +193,7 @@ def test_indexed_until_null_unless_truncated(client):
 
 
 def test_repeat_query_served_from_cache(client, ai):
+    client.queue.jobs[VIDEO] = {"status": "completed"}
     client.post("/search", json=SEARCH)
     first = ai.calls["embed_texts"]
     assert first > 0
@@ -200,6 +203,7 @@ def test_repeat_query_served_from_cache(client, ai):
 
 
 def test_degraded_not_cached(client, ai):
+    client.queue.jobs[VIDEO] = {"status": "completed"}
     ai.fail_rerank = True
     client.post("/search", json=SEARCH)
     first = ai.calls["embed_texts"]
@@ -208,6 +212,7 @@ def test_degraded_not_cached(client, ai):
 
 
 def test_delete_drops_cache(client):
+    client.queue.jobs[VIDEO] = {"status": "completed"}
     client.post("/search", json=SEARCH)
     assert client.cache.get(VIDEO, "verify", 5, "launch march") is not None
     client.delete(f"/video/{VIDEO}")
@@ -241,3 +246,67 @@ def test_status_exposes_camera_events_indexed_until(client):
     client.queue.jobs[VIDEO] = {"job_id": "j", "status": "completed", "stats": stats}
     body = client.get(f"/status/{VIDEO}").json()
     assert body["stats"] == stats
+
+
+def test_not_cached_while_indexing(client, ai):
+    client.queue.jobs[VIDEO] = {"status": "processing"}
+    client.post("/search", json=SEARCH)
+    first = ai.calls["embed_texts"]
+    client.post("/search", json=SEARCH)
+    assert ai.calls["embed_texts"] > first
+    assert client.cache.get(VIDEO, "verify", 5, "launch march") is None
+    client.queue.jobs[VIDEO] = {"status": "completed"}
+    client.post("/search", json=SEARCH)
+    mid = ai.calls["embed_texts"]
+    client.post("/search", json=SEARCH)
+    assert ai.calls["embed_texts"] == mid
+
+
+def test_not_cached_when_queue_errors(client):
+    def boom(video_id):
+        raise redis.ConnectionError()
+
+    client.queue.get_job_status = boom
+    assert client.post("/search", json=SEARCH).status_code == 200
+    assert client.cache.get(VIDEO, "verify", 5, "launch march") is None
+
+
+def test_verify_called_once_for_repeat_event_query(client, ai, db, vec, settings):
+    from PIL import Image
+
+    text = "a person opens the door"
+    db.upsert(
+        [
+            Moment(
+                video_id=VIDEO,
+                kind="event",
+                start=10.0,
+                end=14.0,
+                peak=12.0,
+                text=text,
+                text_vector=vec(text),
+                image_vector=vec(text),
+                thumbnail=None,
+                camera="static",
+            )
+        ]
+    )
+    frames = settings.frames_dir(VIDEO)
+    frames.mkdir(parents=True, exist_ok=True)
+    for i in range(int(30 * settings.analysis_fps) + 1):
+        Image.new("RGB", (32, 18), (i * 3 % 255, 40, 90)).save(frames / f"frame_{i + 1:06d}.jpg")
+    ai.rerank_scores = {text: 0.9}
+    ai.verify_reply = json.dumps(
+        {"verdicts": [{"candidate": 1, "match": True, "timestamp": 12.0, "explanation": "door opens"}]}
+    )
+    client.queue.jobs[VIDEO] = {"status": "completed"}
+    query = {"video_id": VIDEO, "query": "when was the door opened"}
+    first = client.post("/search", json=query).json()
+    assert ai.calls["verify"] == 1
+    second = client.post("/search", json={**query, "query": "  WHEN was   the door opened "}).json()
+    assert ai.calls["verify"] == 1
+    for body in (first, second):
+        top = body["results"][0]
+        assert body["found"] is True
+        assert (top["kind"], top["verification"], top["explanation"]) == ("event", "confirmed", "door opens")
+    assert first["results"] == second["results"]
