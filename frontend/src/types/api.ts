@@ -1,4 +1,4 @@
-// API Types for Semantic Video Search
+// API Types for VideoSearch AI
 
 export interface UploadResponse {
     job_id: string;
@@ -6,6 +6,9 @@ export interface UploadResponse {
     status: JobStatus;
     message: string;
 }
+
+/** Request to seek the player; a fresh nonce makes repeated seeks to the same time fire. */
+export type SeekRequest = { time: number; nonce: number };
 
 export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed';
 
@@ -54,5 +57,6 @@ export interface HealthResponse {
     qdrant: boolean;
     redis: boolean;
     missing_api_keys: string[];
+    max_upload_mb: number;
     timestamp: string;
 }

@@ -2,28 +2,30 @@
 
 import { useRef, useEffect, useState } from 'react';
 import { api } from '@/lib/api';
+import type { SeekRequest } from '@/types/api';
 
 interface VideoPlayerProps {
     videoId: string;
-    seekToTimestamp?: number | null;
+    seekTo: SeekRequest | null;
 }
 
-export default function VideoPlayer({ videoId, seekToTimestamp }: VideoPlayerProps) {
+export default function VideoPlayer({ videoId, seekTo }: VideoPlayerProps) {
     const videoRef = useRef<HTMLVideoElement>(null);
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
     const [isPlaying, setIsPlaying] = useState(false);
     const [isLoading, setIsLoading] = useState(true);
 
+    const progressPct = duration > 0 ? (currentTime / duration) * 100 : 0;
     const videoUrl = api.getVideoUrl(videoId);
 
     useEffect(() => {
-        if (seekToTimestamp !== null && seekToTimestamp !== undefined && videoRef.current) {
-            videoRef.current.currentTime = seekToTimestamp;
+        if (seekTo && videoRef.current) {
+            videoRef.current.currentTime = seekTo.time;
             // isPlaying is updated by the <video> onPlay handler.
             videoRef.current.play().catch(() => undefined);
         }
-    }, [seekToTimestamp]);
+    }, [seekTo]);
 
     const handleTimeUpdate = () => {
         if (videoRef.current) {
@@ -43,9 +45,9 @@ export default function VideoPlayer({ videoId, seekToTimestamp }: VideoPlayerPro
             if (isPlaying) {
                 videoRef.current.pause();
             } else {
-                videoRef.current.play();
+                // isPlaying is updated by the <video> onPlay/onPause handlers.
+                videoRef.current.play().catch(() => undefined);
             }
-            setIsPlaying(!isPlaying);
         }
     };
 
@@ -87,6 +89,7 @@ export default function VideoPlayer({ videoId, seekToTimestamp }: VideoPlayerPro
                 {/* Center play button on hover */}
                 <button
                     onClick={togglePlay}
+                    aria-label={isPlaying ? 'Pause' : 'Play'}
                     className="absolute inset-0 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity bg-black/20"
                 >
                     <div
@@ -111,19 +114,20 @@ export default function VideoPlayer({ videoId, seekToTimestamp }: VideoPlayerPro
                 {/* Progress */}
                 <input
                     type="range"
+                    aria-label="Seek"
                     min={0}
                     max={duration || 100}
                     value={currentTime}
                     onChange={handleSeek}
                     className="w-full h-1 rounded-full cursor-pointer appearance-none"
                     style={{
-                        background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${(currentTime / duration) * 100}%, var(--bg-elevated) ${(currentTime / duration) * 100}%, var(--bg-elevated) 100%)`
+                        background: `linear-gradient(to right, var(--accent) 0%, var(--accent) ${progressPct}%, var(--bg-elevated) ${progressPct}%, var(--bg-elevated) 100%)`
                     }}
                 />
 
                 {/* Time & Play */}
                 <div className="flex items-center justify-between">
-                    <button onClick={togglePlay} className="btn btn-secondary" style={{ padding: '8px 12px' }}>
+                    <button onClick={togglePlay} aria-label={isPlaying ? 'Pause' : 'Play'} className="btn btn-secondary" style={{ padding: '8px 12px' }}>
                         {isPlaying ? (
                             <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24">
                                 <path d="M6 4h4v16H6V4zm8 0h4v16h-4V4z" />

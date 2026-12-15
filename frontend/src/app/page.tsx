@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import {
   Header,
   VideoUploader,
@@ -10,7 +10,7 @@ import {
   SearchResults
 } from '@/components';
 import { api, APIError } from '@/lib/api';
-import type { UploadResponse, SearchResult } from '@/types/api';
+import type { UploadResponse, SearchResult, SeekRequest } from '@/types/api';
 
 type AppState = 'upload' | 'processing' | 'ready';
 
@@ -20,7 +20,8 @@ export default function Home() {
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [lastQuery, setLastQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
-  const [seekTimestamp, setSeekTimestamp] = useState<number | null>(null);
+  const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null);
+  const seekNonce = useRef(0);
   const [error, setError] = useState<string | null>(null);
 
   const handleUploadComplete = useCallback((response: UploadResponse) => {
@@ -51,12 +52,17 @@ export default function Home() {
     }
   }, [videoId]);
 
+  const handleSeek = useCallback((time: number) => {
+    seekNonce.current += 1;
+    setSeekRequest({ time, nonce: seekNonce.current });
+  }, []);
+
   const handleNewVideo = () => {
     setAppState('upload');
     setVideoId(null);
     setSearchResults([]);
     setLastQuery('');
-    setSeekTimestamp(null);
+    setSeekRequest(null);
     setError(null);
   };
 
@@ -138,7 +144,11 @@ export default function Home() {
           {/* Processing State */}
           {appState === 'processing' && videoId && (
             <div className="max-w-lg mx-auto animate-fade-in">
-              <ProcessingStatus videoId={videoId} onComplete={handleProcessingComplete} />
+              <ProcessingStatus
+                videoId={videoId}
+                onComplete={handleProcessingComplete}
+                onRestart={handleNewVideo}
+              />
             </div>
           )}
 
@@ -165,7 +175,7 @@ export default function Home() {
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 {/* Video */}
                 <div className="space-y-6">
-                  <VideoPlayer videoId={videoId} seekToTimestamp={seekTimestamp} />
+                  <VideoPlayer videoId={videoId} seekTo={seekRequest} />
                 </div>
 
                 {/* Search */}
@@ -182,7 +192,7 @@ export default function Home() {
                     <SearchResults
                       results={searchResults}
                       query={lastQuery}
-                      onTimestampClick={setSeekTimestamp}
+                      onTimestampClick={handleSeek}
                     />
                   ) : (
                     <div className="card p-12 text-center">
@@ -214,12 +224,13 @@ export default function Home() {
         }}
       >
         <div className="flex items-center justify-center gap-2">
-          <span>Built with</span>
           <span style={{ color: 'var(--text-secondary)' }}>Next.js</span>
           <span style={{ color: 'var(--border)' }}>•</span>
           <span style={{ color: 'var(--text-secondary)' }}>FastAPI</span>
           <span style={{ color: 'var(--border)' }}>•</span>
-          <span style={{ color: 'var(--text-secondary)' }}>Gemini AI</span>
+          <span style={{ color: 'var(--text-secondary)' }}>Jina AI</span>
+          <span style={{ color: 'var(--border)' }}>•</span>
+          <span style={{ color: 'var(--text-secondary)' }}>Groq</span>
           <span style={{ color: 'var(--border)' }}>•</span>
           <span style={{ color: 'var(--text-secondary)' }}>Qdrant</span>
         </div>

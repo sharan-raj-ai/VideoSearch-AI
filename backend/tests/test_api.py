@@ -109,6 +109,10 @@ def test_health_reports_missing_keys(client, settings):
     assert body["missing_api_keys"] == ["JINA_API_KEY"]
 
 
+def test_health_reports_max_upload_mb(client, settings):
+    assert client.get("/health").json()["max_upload_mb"] == settings.max_video_size_mb
+
+
 def test_search_blank_query_is_422(client):
     assert client.post("/search", json={"video_id": VIDEO, "query": "   "}).status_code == 422
 

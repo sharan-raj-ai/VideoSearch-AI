@@ -26,6 +26,7 @@ export default function SearchBar({ onSearch, isLoading = false, disabled = fals
                 <div className="relative">
                     <input
                         type="text"
+                        aria-label="Search query"
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
                         placeholder="Describe what you're looking for..."

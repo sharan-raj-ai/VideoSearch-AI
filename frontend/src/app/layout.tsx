@@ -16,13 +16,13 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Semantic Video Search | AI-Powered Video Intelligence",
+  title: "VideoSearch AI | Search inside your videos",
   description: "Search through video content using natural language. Powered by advanced AI embeddings and multi-modal understanding.",
   keywords: ["video search", "AI", "semantic search", "machine learning", "video intelligence"],
   authors: [{ name: "Sharan Raj VK" }],
   openGraph: {
-    title: "Semantic Video Search",
-    description: "AI-Powered Video Intelligence Platform",
+    title: "VideoSearch AI",
+    description: "Search inside your videos with natural language",
     type: "website",
   },
 };

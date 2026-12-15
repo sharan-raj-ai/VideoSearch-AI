@@ -126,7 +126,13 @@ def health(settings: Settings = Depends(get_settings)):
         logger.warning("Redis health check failed: {}", exc)
     missing = settings.missing_keys()
     status = "healthy" if qdrant_ok and redis_ok and not missing else "degraded"
-    return HealthResponse(status=status, qdrant=qdrant_ok, redis=redis_ok, missing_api_keys=missing)
+    return HealthResponse(
+        status=status,
+        qdrant=qdrant_ok,
+        redis=redis_ok,
+        missing_api_keys=missing,
+        max_upload_mb=settings.max_video_size_mb,
+    )
 
 
 @app.post("/upload", response_model=UploadResponse, tags=["Videos"])

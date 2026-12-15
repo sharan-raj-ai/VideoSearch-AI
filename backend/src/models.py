@@ -82,4 +82,5 @@ class HealthResponse(BaseModel):
     qdrant: bool
     redis: bool
     missing_api_keys: list[str] = Field(default_factory=list)
+    max_upload_mb: int
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))

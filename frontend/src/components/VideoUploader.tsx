@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { api, APIError } from '@/lib/api';
 import type { UploadResponse } from '@/types/api';
 
@@ -14,7 +14,20 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
     const [uploadProgress, setUploadProgress] = useState(0);
     const [error, setError] = useState<string | null>(null);
     const [selectedFile, setSelectedFile] = useState<File | null>(null);
+    const [maxUploadMb, setMaxUploadMb] = useState(500);
     const fileInputRef = useRef<HTMLInputElement>(null);
+
+    useEffect(() => {
+        let cancelled = false;
+        api.health()
+            .then((h) => {
+                if (!cancelled && h.max_upload_mb > 0) setMaxUploadMb(h.max_upload_mb);
+            })
+            .catch(() => undefined);
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     const handleDragOver = useCallback((e: React.DragEvent) => {
         e.preventDefault();
@@ -26,21 +39,20 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
         setIsDragging(false);
     }, []);
 
-    const validateFile = (file: File): boolean => {
+    const validateFile = useCallback((file: File): boolean => {
         const validTypes = ['video/mp4', 'video/avi', 'video/mov', 'video/mkv', 'video/webm', 'video/quicktime'];
         if (!validTypes.includes(file.type) && !file.name.match(/\.(mp4|avi|mov|mkv|webm)$/i)) {
             setError('Please upload a video file (MP4, AVI, MOV, MKV, or WebM)');
             return false;
         }
 
-        const maxSize = 500 * 1024 * 1024;
-        if (file.size > maxSize) {
-            setError('File size must be under 500MB');
+        if (file.size > maxUploadMb * 1024 * 1024) {
+            setError(`File size must be under ${maxUploadMb} MB`);
             return false;
         }
 
         return true;
-    };
+    }, [maxUploadMb]);
 
     const handleDrop = useCallback((e: React.DragEvent) => {
         e.preventDefault();
@@ -51,7 +63,7 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
         if (file && validateFile(file)) {
             setSelectedFile(file);
         }
-    }, []);
+    }, [validateFile]);
 
     const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
         setError(null);
@@ -68,13 +80,10 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
         setError(null);
         setUploadProgress(0);
 
-        const progressInterval = setInterval(() => {
-            setUploadProgress(prev => prev >= 90 ? prev : prev + Math.random() * 15);
-        }, 200);
-
         try {
-            const response = await api.uploadVideo(selectedFile);
-            clearInterval(progressInterval);
+            const response = await api.uploadVideo(selectedFile, (fraction) => {
+                setUploadProgress(fraction * 100);
+            });
             setUploadProgress(100);
 
             setTimeout(() => {
@@ -85,7 +94,6 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
             }, 300);
 
         } catch (err) {
-            clearInterval(progressInterval);
             setIsUploading(false);
             setUploadProgress(0);
             setError(err instanceof APIError ? err.message : 'Upload failed. Please try again.');
@@ -181,7 +189,7 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
                                 {isDragging ? 'Drop your video here' : 'Drop a video file here'}
                             </p>
                             <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>
-                                or click to browse • MP4, WebM, MOV up to 500MB
+                                or click to browse • MP4, WebM, MOV up to {maxUploadMb} MB
                             </p>
                         </div>
                     </div>

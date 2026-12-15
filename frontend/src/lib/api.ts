@@ -1,4 +1,4 @@
-// API Client for Semantic Video Search Backend
+// API Client for the VideoSearch AI backend
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
 
@@ -50,21 +50,32 @@ export const api = {
     /**
      * Upload a video for processing
      */
-    async uploadVideo(file: File): Promise<UploadResponse> {
-        const formData = new FormData();
-        formData.append('file', file);
+    uploadVideo(file: File, onProgress?: (fraction: number) => void): Promise<UploadResponse> {
+        return new Promise((resolve, reject) => {
+            const formData = new FormData();
+            formData.append('file', file);
 
-        const response = await fetch(`${API_BASE_URL}/upload`, {
-            method: 'POST',
-            body: formData,
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', `${API_BASE_URL}/upload`);
+            xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable && e.total > 0) onProgress?.(e.loaded / e.total);
+            };
+            xhr.onload = () => {
+                let body: { detail?: string } | null = null;
+                try {
+                    body = JSON.parse(xhr.responseText);
+                } catch {
+                    body = null;
+                }
+                if (xhr.status >= 200 && xhr.status < 300 && body) {
+                    resolve(body as unknown as UploadResponse);
+                } else {
+                    reject(new APIError(xhr.status, body?.detail || 'Upload failed'));
+                }
+            };
+            xhr.onerror = () => reject(new APIError(0, 'Network error during upload'));
+            xhr.send(formData);
         });
-
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ detail: 'Upload failed' }));
-            throw new APIError(response.status, error.detail);
-        }
-
-        return response.json();
     },
 
     /**

@@ -109,11 +109,14 @@ The script prints Recall@1, Recall@5, MRR and median latency per mode as a Markd
 
 ```bash
 cd backend
-uv run pytest -q   # 38 tests: retrieval logic, API, provider clients, full FFmpeg pipeline
+uv run pytest -q   # 56 tests: retrieval logic, API, provider clients, full FFmpeg pipeline
 uv run ruff check . && uv run ruff format --check .
+
+cd ../frontend
+npm test           # component tests (Vitest + Testing Library)
 ```
 
-The tests use an in-memory Qdrant, a deterministic fake AI provider and a mocked HTTP transport, so they need no API keys or network. CI runs them along with the frontend lint and build on every push.
+The tests use an in-memory Qdrant, a deterministic fake AI provider and a mocked HTTP transport, so they need no API keys or network. CI runs them along with the frontend tests, lint and build on every push.
 
 ## Configuration
 
