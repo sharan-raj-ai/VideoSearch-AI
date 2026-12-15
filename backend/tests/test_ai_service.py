@@ -5,7 +5,14 @@ import json
 import httpx
 import pytest
 
-from src.ai_service import GROQ_QUOTA_MESSAGE, JINA_QUOTA_MESSAGE, AIService, AIServiceError, QuotaExceededError
+from src.ai_service import (
+    GROQ_QUOTA_MESSAGE,
+    JINA_QUOTA_MESSAGE,
+    AIService,
+    AIServiceError,
+    QuotaExceededError,
+    RateLimitBusy,
+)
 
 
 def make_service(settings, handler, **kwargs):
@@ -211,7 +218,7 @@ def test_groq_calls_go_through_rate_limiter(settings, tmp_path):
 
     service = make_service(settings, handler, groq_rpm=5)
     acquired = []
-    service._groq_limiter.acquire = lambda: acquired.append(1)
+    service._groq_limiter.acquire = lambda max_wait=None: acquired.append(1)
     service.transcribe(str(audio))
     _chat_call(service)
     assert len(acquired) == 2
@@ -232,3 +239,49 @@ def test_fast_retry_gives_up_quickly(settings, monkeypatch):
         make_service(settings, handler, fast_retry=True).embed_texts(["x"])
     assert len(attempts) == 2
     assert sum(slept) <= 5
+
+
+def test_fast_mode_limiter_busy_raises_quickly(settings):
+    calls = []
+    service = make_service(
+        settings, lambda r: calls.append(1) or httpx.Response(200, json={}), groq_rpm=1, fast_retry=True
+    )
+    slept = []
+    service._groq_limiter._sleep = slept.append
+    service._chat({"model": "m"}, "groq_text")  # takes the only slot
+    with pytest.raises(RateLimitBusy):
+        service._chat({"model": "m"}, "groq_text")
+    assert slept == []
+    assert len(calls) == 1  # no HTTP call for the refused request
+
+
+def test_normal_mode_limiter_waits_instead_of_raising(settings):
+    service = make_service(settings, lambda r: httpx.Response(200, json={}), groq_rpm=1)
+    slept = []
+    service._groq_limiter._sleep = lambda s: (slept.append(s), service._groq_limiter._stamps.clear())
+    service._chat({"model": "m"}, "groq_text")
+    service._chat({"model": "m"}, "groq_text")
+    assert len(slept) == 1
+
+
+def test_fast_retry_stops_after_delay(settings, monkeypatch):
+    clock = {"now": 100.0}
+    monkeypatch.setattr("tenacity.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: None)
+    attempts = []
+
+    def handler(request):
+        attempts.append(1)
+        clock["now"] += 6.0  # the first attempt alone used more than the 5 s budget
+        return httpx.Response(503)
+
+    with pytest.raises(AIServiceError):
+        make_service(settings, handler, fast_retry=True).embed_texts(["x"])
+    assert len(attempts) == 1
+
+
+def test_fast_mode_uses_short_http_timeout(settings):
+    service = AIService(settings=settings, fast_retry=True)
+    assert service.http.timeout.read == 10.0
+    assert service.http.timeout.connect == 5.0
+    assert AIService(settings=settings).http.timeout.read == 120.0

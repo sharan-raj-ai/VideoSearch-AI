@@ -15,10 +15,10 @@ from typing import Protocol
 
 import httpx
 from loguru import logger
-from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
+from tenacity import Retrying, retry_if_exception, stop_after_attempt, stop_after_delay, wait_exponential
 
 from .config import Settings, get_settings
-from .ratelimit import RateLimiter
+from .ratelimit import LimiterBusy, RateLimiter
 
 JINA_EMBED_URL = "https://api.jina.ai/v1/embeddings"
 JINA_RERANK_URL = "https://api.jina.ai/v1/rerank"
@@ -32,6 +32,13 @@ JINA_QUOTA_MESSAGE = "Jina free token balance used up, create a new free key at 
 
 class AIServiceError(Exception):
     """Raised when a provider call fails after retries."""
+
+
+class RateLimitBusy(AIServiceError):
+    """The client-side Groq rate limit has no free slot soon enough (fast mode only)."""
+
+
+FAST_LIMITER_MAX_WAIT = 2.0
 
 
 class QuotaExceededError(AIServiceError):
@@ -70,7 +77,7 @@ def _make_retrying(fast: bool) -> Retrying:
     if fast:
         return Retrying(
             retry=retry_if_exception(_is_retryable),
-            stop=stop_after_attempt(2),
+            stop=stop_after_attempt(2) | stop_after_delay(5),
             wait=wait_exponential(multiplier=1, min=1, max=4),
             reraise=True,
         )
@@ -109,7 +116,9 @@ class AIService:
         fast_retry: bool = False,
     ):
         self.settings = settings or get_settings()
-        self.http = client or httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0))
+        timeout = httpx.Timeout(10.0, connect=5.0) if fast_retry else httpx.Timeout(120.0, connect=10.0)
+        self.http = client or httpx.Client(timeout=timeout)
+        self._groq_max_wait = FAST_LIMITER_MAX_WAIT if fast_retry else None
         self._retrying = _make_retrying(fast_retry)
         self._groq_limiter = RateLimiter(groq_rpm)
         self._usage = dict.fromkeys(USAGE_KEYS, 0)
@@ -119,6 +128,12 @@ class AIService:
         """A copy of the provider call counters."""
         with self._usage_lock:
             return dict(self._usage)
+
+    def _acquire_groq(self) -> None:
+        try:
+            self._groq_limiter.acquire(self._groq_max_wait)
+        except LimiterBusy as exc:
+            raise RateLimitBusy(str(exc)) from exc
 
     def _count(self, key: str, amount: int = 1) -> None:
         with self._usage_lock:
@@ -224,7 +239,7 @@ class AIService:
         return self._retrying(self._transcribe_once, audio_path)
 
     def _transcribe_once(self, audio_path: str) -> dict:
-        self._groq_limiter.acquire()
+        self._acquire_groq()
         path = Path(audio_path)
         with path.open("rb") as handle:
             response = self.http.post(
@@ -260,7 +275,7 @@ class AIService:
         return self._retrying(self._chat_once, payload, counter)
 
     def _chat_once(self, payload: dict, counter: str) -> dict:
-        self._groq_limiter.acquire()
+        self._acquire_groq()
         response = self.http.post(GROQ_CHAT_URL, headers=self._groq_headers(), json=payload)
         _raise_if_groq_quota(response)
         response.raise_for_status()

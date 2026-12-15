@@ -8,12 +8,17 @@ from collections.abc import Callable
 WINDOW_SECONDS = 60.0
 
 
+class LimiterBusy(Exception):
+    """The required wait exceeds the caller's `max_wait`."""
+
+
 class RateLimiter:
     """
     Sliding-window limiter: at most `rpm` acquires in any 60 s window.
 
     `acquire()` blocks until a slot is free. `rpm <= 0` means unlimited.
-    Thread-safe; `clock` and `sleep` can be injected for tests.
+    With `max_wait`, it raises `LimiterBusy` instead of sleeping longer than that.
+    Thread-safe (the lock is not held while sleeping); `clock` and `sleep` can be injected.
     """
 
     def __init__(
@@ -29,15 +34,18 @@ class RateLimiter:
         self._stamps: deque[float] = deque()
         self._lock = threading.Lock()
 
-    def acquire(self) -> None:
+    def acquire(self, max_wait: float | None = None) -> None:
         if self.rpm <= 0:
             return
-        with self._lock:
-            while True:
+        while True:
+            with self._lock:
                 now = self._clock()
                 while self._stamps and now - self._stamps[0] >= WINDOW_SECONDS:
                     self._stamps.popleft()
                 if len(self._stamps) < self.rpm:
                     self._stamps.append(now)
                     return
-                self._sleep(max(0.0, self._stamps[0] + WINDOW_SECONDS - now))
+                wait = max(0.0, self._stamps[0] + WINDOW_SECONDS - now)
+                if max_wait is not None and wait > max_wait:
+                    raise LimiterBusy(f"rate limit busy, would wait {wait:.1f}s")
+            self._sleep(wait)
