@@ -202,7 +202,7 @@ def search(
         raise HTTPException(404, "Video not found or not indexed yet")
     mode = request.mode or ("rerank" if settings.enable_rerank else "hybrid")
     try:
-        hits = search_video(request.query, video_id, request.top_k, db, ai, mode=mode)
+        outcome = search_video(request.query, video_id, request.top_k, db, ai, settings, mode=mode)
     except AIServiceError as exc:
         raise HTTPException(502, f"AI provider error: {exc}") from exc
     results = [
@@ -210,11 +210,11 @@ def search(
             timestamp=h.timestamp,
             end=h.end,
             score=h.score,
-            type=ResultType(h.type),
+            type=ResultType.VISUAL if h.kind == "event" else ResultType.AUDIO,
             thumbnail_url=f"/thumbnails/{h.thumbnail}" if h.thumbnail else None,
             transcript_snippet=h.text,
         )
-        for h in hits
+        for h in outcome.hits
     ]
     return SearchResponse(
         query=request.query, video_id=request.video_id, mode=mode, results=results, total_results=len(results)

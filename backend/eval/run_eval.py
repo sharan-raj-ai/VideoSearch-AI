@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from src.ai_service import get_ai_service
+from src.config import get_settings
 from src.evaluation import EvalCase, first_relevant_rank, mrr, recall_at_k
 from src.search import search_video
 from src.vector_db import get_vector_db
@@ -37,14 +38,14 @@ def main() -> None:
     args = parser.parse_args()
 
     cases = load_cases(args.queries)
-    db, ai = get_vector_db(), get_ai_service()
+    db, ai, settings = get_vector_db(), get_ai_service(), get_settings()
 
     rows = []
     for mode in args.modes:
         ranks, latencies = [], []
         for case in cases:
             started = time.perf_counter()
-            hits = search_video(case.query, case.video_id, 10, db, ai, mode=mode)
+            hits = search_video(case.query, case.video_id, 10, db, ai, settings, mode=mode).hits
             latencies.append(time.perf_counter() - started)
             ranks.append(first_relevant_rank([h.timestamp for h in hits], case.relevant, args.tolerance))
             time.sleep(args.pause)

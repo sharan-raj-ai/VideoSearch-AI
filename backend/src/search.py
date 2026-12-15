@@ -1,109 +1,206 @@
 """
-Search pipeline: query embedding -> hybrid retrieval -> optional rerank -> dedup.
+Search pipeline: rewrite -> hybrid retrieval per query -> RRF -> rerank -> dedupe ->
+double-check -> assemble.
 
 Modes (also used by the evaluation script):
-- "dense":   vector similarity only
-- "hybrid":  vector + BM25, fused with RRF in Qdrant
-- "rerank":  hybrid, then a cross-encoder reorders text-bearing candidates
+- "dense":   vector similarity only (text + image vectors)
+- "hybrid":  dense + BM25, fused with RRF in Qdrant
+- "rerank":  query rewrites, hybrid per query fused with RRF, then the Jina reranker
+             reorders text-bearing candidates; `found` from absolute rerank scores
+- "verify":  "rerank", then one vision call double-checks the top event candidates
 """
 
 from dataclasses import dataclass
+from typing import Literal
 
 from loguru import logger
 from qdrant_client.http import models
 
 from .ai_service import AIProvider, AIServiceError
-from .fusion import RRF_K
+from .config import Settings
+from .fusion import RRF_K, order_by_score, rrf
 from .sparse import encode_query
 from .vector_db import VectorDB
+from .verify import Verdict, verify_candidates
 
 CANDIDATE_POOL = 30
 DEDUP_WINDOW_SECONDS = 2.0
+MODES = ("dense", "hybrid", "rerank", "verify")
+
+Verification = Literal["confirmed", "possible", "unverified"]
 
 
 @dataclass
 class Hit:
-    timestamp: float
-    score: float  # relative relevance in [0, 1]; the best hit is 1.0
-    type: str
+    kind: str  # "event" | "speech"
+    start: float
+    end: float | None
+    timestamp: float  # the jump point
     text: str | None
     thumbnail: str | None
-    end: float | None
+    verification: Verification
+    explanation: str | None
+    score: float  # relative relevance in [0, 1]; the best hit is 1.0
+
+
+@dataclass
+class SearchOutcome:
+    hits: list[Hit]
+    found: bool
+    indexed_until: float | None
+    degraded: bool  # an AI step failed and the answer fell back
 
 
 def _dedupe(candidates: list[dict], window: float = DEDUP_WINDOW_SECONDS) -> list[dict]:
-    """Keep the best candidate per time window and modality."""
+    """Keep the best candidate per time window and kind."""
     kept: list[dict] = []
     for cand in candidates:
-        clash = any(k["type"] == cand["type"] and abs(k["timestamp"] - cand["timestamp"]) < window for k in kept)
+        clash = any(k["kind"] == cand["kind"] and abs(k["timestamp"] - cand["timestamp"]) < window for k in kept)
         if not clash:
             kept.append(cand)
     return kept
 
 
-def _rerank_text_slots(query: str, order: list[str], by_id: dict[str, dict], ai: AIProvider) -> list[str]:
+def _rerank_text_slots(
+    query: str, order: list[str], by_id: dict[str, dict], ai: AIProvider
+) -> tuple[list[str], dict[str, float]]:
     """
     Reorder the text-bearing candidates by reranker score, in the slots they already
-    occupy. Purely visual moments (nothing to rerank) keep their positions.
+    occupy. Purely visual moments (nothing to rerank) keep their positions and get no
+    score. Raises AIServiceError if the reranker fails.
     """
     text_ids = [i for i in order if by_id[i].get("text")]
     if not text_ids:
-        return order
+        return order, {}
+    scores = dict(zip(text_ids, ai.rerank(query, [by_id[i]["text"] for i in text_ids]), strict=True))
+    reranked = iter(sorted(text_ids, key=lambda i: scores[i], reverse=True))
+    return [next(reranked) if by_id[i].get("text") else i for i in order], scores
+
+
+def _queries(query: str, ai: AIProvider) -> tuple[list[str], bool]:
+    """`[query, *rewrites]` and whether the rewrite step failed."""
     try:
-        scores = ai.rerank(query, [by_id[i]["text"] for i in text_ids])
+        rewrites = ai.rewrite_query(query)
     except AIServiceError as exc:
-        logger.warning("Rerank skipped: {}", exc)
-        return order
-    reranked = iter(i for _, i in sorted(zip(scores, text_ids), key=lambda p: p[0], reverse=True))
-    return [next(reranked) if by_id[i].get("text") else i for i in order]
+        logger.warning("Query rewrite failed, using the original query only: {}", exc)
+        return [query], True
+    queries = [query]
+    for text in rewrites:
+        text = text.strip() if isinstance(text, str) else ""
+        if text and text not in queries:
+            queries.append(text)
+    return queries, False
+
+
+def _retrieve(queries: list[str], video_id: str, db: VectorDB, ai: AIProvider, use_sparse: bool) -> dict[str, dict]:
+    """Candidates for every query, fused with RRF; returned in fused order."""
+    vectors = ai.embed_texts(queries, is_query=True)  # one call; quota errors propagate
+    rankings: list[list[str]] = []
+    by_id: dict[str, dict] = {}
+    for text, vector in zip(queries, vectors, strict=True):
+        indices, values = encode_query(text)
+        sparse = models.SparseVector(indices=indices, values=values)
+        found = db.candidates(video_id, vector, sparse, CANDIDATE_POOL, use_sparse=use_sparse)
+        for cand in found:
+            by_id.setdefault(cand["id"], cand)
+        rankings.append([c["id"] for c in found])
+    return {i: by_id[i] for i in order_by_score(rrf(rankings))}
+
+
+def _passes(cand: dict, scores: dict[str, float], settings: Settings) -> bool:
+    """The absolute rerank-score test; image-only events have no score and never pass."""
+    score = scores.get(cand["id"])
+    if score is None:
+        return False
+    threshold = settings.speech_min_score if cand["kind"] == "speech" else settings.unverified_min_score
+    return score >= threshold
 
 
 def search_video(
     query: str,
     video_id: str,
     top_k: int,
-    vector_db: VectorDB,
+    db: VectorDB,
     ai: AIProvider,
-    mode: str = "rerank",
-) -> list[Hit]:
-    if mode not in {"dense", "hybrid", "rerank"}:
+    settings: Settings,
+    mode: str = "verify",
+    indexed_until: float | None = None,
+) -> SearchOutcome:
+    if mode not in MODES:
         raise ValueError(f"Unknown search mode: {mode}")
+    smart = mode in ("rerank", "verify")
+    degraded = False
 
-    dense_q = ai.embed_texts([query], is_query=True)[0]
-    indices, values = encode_query(query)
-    sparse_q = models.SparseVector(indices=indices, values=values)
+    queries = [query]
+    if smart and settings.enable_query_rewrite:
+        queries, failed = _queries(query, ai)
+        degraded |= failed
 
-    candidates = vector_db.candidates(video_id, dense_q, sparse_q, CANDIDATE_POOL, use_sparse=(mode != "dense"))
-    if not candidates:
-        return []
-    # Interim mapping onto the legacy Hit shape (replaced by the search rewrite).
-    for c in candidates:
-        c["type"] = "visual" if c["kind"] == "event" else "audio"
-        c["timestamp"] = c["peak"] if c.get("peak") is not None else c["start"]
+    by_id = _retrieve(queries, video_id, db, ai, use_sparse=(mode != "dense"))
+    for c in by_id.values():
+        c["timestamp"] = float(c["peak"] if c.get("peak") is not None else c["start"])
+    order = list(by_id)
 
-    by_id = {c["id"]: c for c in candidates}
-    order = [c["id"] for c in candidates]  # first-stage (retrieval) order
+    scores: dict[str, float] = {}
+    if smart and order:
+        try:
+            order, scores = _rerank_text_slots(query, order, by_id, ai)
+        except AIServiceError as exc:
+            logger.warning("Rerank skipped: {}", exc)
+            degraded = True
 
-    if mode == "rerank":
-        order = _rerank_text_slots(query, order, by_id, ai)
+    pool = _dedupe([by_id[i] for i in order])
 
-    top = _dedupe([by_id[i] for i in order])[:top_k]
-    if not top:
-        return []
+    verdicts: dict[str, Verdict] | None = None
+    if mode == "verify" and settings.enable_verification:
+        events = [c for c in pool if c["kind"] == "event"][: settings.verify_top_n]
+        verdicts = verify_candidates(query, events, ai, settings, video_id) if events else {}
+        if verdicts is None:
+            degraded = True
+    verified = bool(verdicts)  # at least one candidate was actually double-checked
+
+    def status(cand: dict) -> Verification:
+        verdict = (verdicts or {}).get(cand["id"])
+        if verdict is None:
+            return "unverified"
+        return "confirmed" if verdict.match else "possible"
+
+    if verified:
+        confirmed = [c for c in pool if status(c) == "confirmed"]
+        speech = [c for c in pool if c["kind"] == "speech" and _passes(c, scores, settings)]
+        chosen = {c["id"] for c in confirmed + speech}
+        pool = confirmed + speech + [c for c in pool if c["id"] not in chosen]
+    top = pool[:top_k]
+
+    if mode in ("dense", "hybrid"):
+        found = bool(top)
+    elif verified:
+        found = any(status(c) == "confirmed" for c in top) or any(
+            c["kind"] == "speech" and _passes(c, scores, settings) for c in top
+        )
+    else:
+        found = any(_passes(c, scores, settings) for c in top)
 
     # Rank-based relevance relative to the best hit (RRF-style decay), so scores
     # mean the same thing in every mode.
     def relevance(rank: int) -> float:
         return round((RRF_K + 1) / (RRF_K + rank), 4)
 
-    return [
-        Hit(
-            timestamp=float(c["timestamp"]),
-            score=relevance(rank),
-            type=c["type"],
-            text=c.get("text"),
-            thumbnail=c.get("thumbnail"),
-            end=c.get("end"),
+    hits = []
+    for rank, c in enumerate(top, start=1):
+        verdict = (verdicts or {}).get(c["id"])
+        state = status(c)
+        hits.append(
+            Hit(
+                kind=c["kind"],
+                start=float(c["start"]),
+                end=c.get("end"),
+                timestamp=verdict.timestamp if state == "confirmed" else c["timestamp"],
+                text=c.get("text"),
+                thumbnail=c.get("thumbnail"),
+                verification=state,
+                explanation=(verdict.explanation or None) if verdict else None,
+                score=relevance(rank),
+            )
         )
-        for rank, c in enumerate(top, start=1)
-    ]
+    return SearchOutcome(hits=hits, found=found, indexed_until=indexed_until, degraded=degraded)

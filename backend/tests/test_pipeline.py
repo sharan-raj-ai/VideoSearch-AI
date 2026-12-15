@@ -83,8 +83,8 @@ def test_index_video_end_to_end(sample_video, settings, db, ai):
     assert list(settings.thumbnails_dir.glob(f"{video_id}_*.jpg"))
     assert not (settings.temp_dir / video_id).exists()  # temp files cleaned up
 
-    hits = search_video("pattern", video_id, 3, db, ai, mode="hybrid")
-    audio = [h for h in hits if h.type == "audio"]
+    hits = search_video("pattern", video_id, 3, db, ai, settings, mode="hybrid").hits
+    audio = [h for h in hits if h.kind == "speech"]
     assert audio and audio[0].timestamp == 3.5
 
 

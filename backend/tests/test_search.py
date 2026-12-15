@@ -52,58 +52,58 @@ def indexed(db, vec):
     return db
 
 
-def test_dense_finds_semantically_matching_frame(indexed, ai):
+def test_dense_finds_semantically_matching_frame(indexed, ai, settings):
     ai.aliases["aerial view of trees"] = "drone shot of a forest"
-    hits = search_video("aerial view of trees", VIDEO, 3, indexed, ai, mode="dense")
+    hits = search_video("aerial view of trees", VIDEO, 3, indexed, ai, settings, mode="dense").hits
     # Dense mode now fuses the text and image lists, so the frame (rank 1 of the image
     # list only) can tie with a speech segment (rank 1 of the text list).
-    frame = [h for h in hits[:2] if h.type == "visual"]
+    frame = [h for h in hits[:2] if h.kind == "event"]
     assert frame and frame[0].timestamp == 5
     assert hits[0].score == 1.0
 
 
-def test_hybrid_finds_exact_keyword_by_bm25(indexed, ai):
+def test_hybrid_finds_exact_keyword_by_bm25(indexed, ai, settings):
     # The fake dense vectors carry no meaning for this query, so only BM25 can find it.
-    hybrid = search_video("zorblax", VIDEO, 3, indexed, ai, mode="hybrid")
+    hybrid = search_video("zorblax", VIDEO, 3, indexed, ai, settings, mode="hybrid").hits
     assert hybrid[0].timestamp == 70
     assert "Zorblax" in hybrid[0].text
 
 
-def test_results_are_scoped_to_one_video(indexed, ai):
-    hits = search_video("revenue", VIDEO, 10, indexed, ai, mode="hybrid")
+def test_results_are_scoped_to_one_video(indexed, ai, settings):
+    hits = search_video("revenue", VIDEO, 10, indexed, ai, settings, mode="hybrid").hits
     assert hits
     assert all(h.timestamp != 12 for h in hits)
 
 
-def test_near_duplicate_moments_are_collapsed(indexed, ai):
+def test_near_duplicate_moments_are_collapsed(indexed, ai, settings):
     ai.aliases["forest"] = "drone shot of a forest"
-    hits = search_video("forest", VIDEO, 10, indexed, ai, mode="dense")
-    visual_times = [h.timestamp for h in hits if h.type == "visual"]
+    hits = search_video("forest", VIDEO, 10, indexed, ai, settings, mode="dense").hits
+    visual_times = [h.timestamp for h in hits if h.kind == "event"]
     assert visual_times.count(5) + visual_times.count(6) == 1
 
 
-def test_rerank_promotes_the_passage_the_reranker_prefers(indexed, ai):
+def test_rerank_promotes_the_passage_the_reranker_prefers(indexed, ai, settings):
     ai.rerank_scores = {"The weather in Bengaluru was pleasant": 0.99}
-    hits = search_video("how was the climate", VIDEO, 3, indexed, ai, mode="rerank")
+    hits = search_video("how was the climate", VIDEO, 3, indexed, ai, settings, mode="rerank").hits
     assert hits[0].timestamp == 40
 
 
-def test_rerank_failure_falls_back_to_hybrid(indexed, ai):
+def test_rerank_failure_falls_back_to_hybrid(indexed, ai, settings):
     ai.fail_rerank = True
-    hits = search_video("revenue", VIDEO, 3, indexed, ai, mode="rerank")
+    hits = search_video("revenue", VIDEO, 3, indexed, ai, settings, mode="rerank").hits
     assert hits[0].timestamp == 10
 
 
-def test_scores_are_relative_and_bounded(indexed, ai):
-    hits = search_video("revenue percent", VIDEO, 5, indexed, ai, mode="hybrid")
+def test_scores_are_relative_and_bounded(indexed, ai, settings):
+    hits = search_video("revenue percent", VIDEO, 5, indexed, ai, settings, mode="hybrid").hits
     assert hits[0].score == 1.0
     assert all(0.0 <= h.score <= 1.0 for h in hits)
     assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
 
 
-def test_unknown_mode_is_rejected(indexed, ai):
+def test_unknown_mode_is_rejected(indexed, ai, settings):
     with pytest.raises(ValueError):
-        search_video("x", VIDEO, 3, indexed, ai, mode="magic")
+        search_video("x", VIDEO, 3, indexed, ai, settings, mode="magic")
 
 
 def test_delete_removes_only_that_video(indexed):
@@ -112,14 +112,14 @@ def test_delete_removes_only_that_video(indexed):
     assert indexed.count(OTHER) == 1
 
 
-def test_rerank_keeps_visual_moments_in_place(indexed, ai):
+def test_rerank_keeps_visual_moments_in_place(indexed, ai, settings):
     ai.aliases["forest"] = "drone shot of a forest"
-    before = search_video("forest", VIDEO, 5, indexed, ai, mode="hybrid")
+    before = search_video("forest", VIDEO, 5, indexed, ai, settings, mode="hybrid").hits
     ai.rerank_scores = {"Next we cover the Zorblax integration": 0.9}
-    after = search_video("forest", VIDEO, 5, indexed, ai, mode="rerank")
-    visual_rank = lambda hits: [i for i, h in enumerate(hits) if h.type == "visual"]  # noqa: E731
+    after = search_video("forest", VIDEO, 5, indexed, ai, settings, mode="rerank").hits
+    visual_rank = lambda hits: [i for i, h in enumerate(hits) if h.kind == "event"]  # noqa: E731
     assert visual_rank(before) == visual_rank(after)
-    first_audio = next(h for h in after if h.type == "audio")
+    first_audio = next(h for h in after if h.kind == "speech")
     assert "Zorblax" in first_audio.text
 
 
@@ -192,3 +192,321 @@ def test_delete_video_removes_all_kinds(db, vec):
     assert db.delete_video(VIDEO) == 2
     assert db.count(VIDEO) == 0
     assert db.count(OTHER) == 1
+
+
+# --- Event search: rewrite, fuse, rerank, double-check, assemble ---------------------------
+
+import json  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from PIL import Image  # noqa: E402
+
+from src.ai_service import AIServiceError, QuotaExceededError  # noqa: E402
+
+DOOR = "a person opens the front door"
+CAR = "a car drives past the gate"
+DOG = "a dog crosses the yard"
+SPEECH = "please close the door behind you"
+
+
+def write_frames(settings, video_id, until: float) -> Path:
+    """Synthetic frames at ANALYSIS_FPS from 0 to `until`, named like ffmpeg's output."""
+    frames = settings.frames_dir(video_id)
+    frames.mkdir(parents=True, exist_ok=True)
+    for i in range(int(until * settings.analysis_fps) + 1):
+        Image.new("RGB", (32, 18), (i * 3 % 255, 40, 90)).save(frames / f"frame_{i + 1:06d}.jpg")
+    return frames
+
+
+def window(video_id, start, end, peak, text, vec):
+    return Moment(
+        video_id=video_id,
+        kind="event",
+        start=start,
+        end=end,
+        peak=peak,
+        text=text,
+        text_vector=vec(text),
+        image_vector=vec(text),
+        thumbnail=None,
+        camera=None,
+    )
+
+
+@pytest.fixture
+def scene(db, ai, vec, settings):
+    """Three described events with frames on disk, one speech segment; rerank order DOOR, CAR, DOG."""
+    db.upsert(
+        [
+            window(VIDEO, 10, 14, 12, DOOR, vec),
+            window(VIDEO, 30, 34, 32, CAR, vec),
+            window(VIDEO, 50, 54, 52, DOG, vec),
+            audio(VIDEO, 70, SPEECH, vec),
+        ]
+    )
+    write_frames(settings, VIDEO, 60)
+    ai.rerank_scores = {DOOR: 0.9, CAR: 0.5, DOG: 0.1, SPEECH: 0.0}
+    return db
+
+
+def capture_verify(ai):
+    """Record the sheets of every verify call and whether they existed at call time."""
+    seen: list[list[str]] = []
+    real = ai.verify
+
+    def spy(question, sheets):
+        seen.append(list(sheets))
+        assert all(Path(s).is_file() for s in sheets)
+        return real(question, sheets)
+
+    ai.verify = spy
+    return seen
+
+
+def verdicts(*items):
+    return json.dumps(
+        {"verdicts": [{"candidate": c, "match": m, "timestamp": t, "explanation": f"c{c}"} for c, m, t in items]}
+    )
+
+
+def test_rewrite_recovers_abstract_query(db, ai, vec, settings):
+    db.upsert(
+        [
+            window(VIDEO, 10, 14, 12, "person forces door", vec),
+            window(VIDEO, 30, 34, 32, "a bird lands on the fence", vec),
+            window(VIDEO, 50, 54, 52, "rain falls on the street", vec),
+        ]
+    )
+    ai.rewrites = {"intruder": ["person forces door", "someone breaks in through a door"]}
+    ai.aliases["someone breaks in through a door"] = "person forces door"
+    outcome = search_video("intruder", VIDEO, 3, db, ai, settings, mode="rerank")
+    assert ai.calls["rewrite_query"] == 1
+    assert outcome.hits[0].text == "person forces door"
+    assert outcome.hits[0].kind == "event"
+
+
+def test_all_queries_embedded_in_one_call(scene, ai, settings):
+    ai.rewrites = {"door": ["a door opens", "someone at the door"]}
+    before = ai.calls["embed_texts"]
+    search_video("door", VIDEO, 3, scene, ai, settings, mode="rerank")
+    assert ai.calls["embed_texts"] - before == 1
+
+
+def test_verify_confirms_and_sets_timestamp(scene, ai, settings):
+    seen = capture_verify(ai)
+    ai.verify_reply = verdicts((1, True, 12.5), (2, False, None), (3, False, None))
+    outcome = search_video("when was the door opened", VIDEO, 5, scene, ai, settings)
+    top = outcome.hits[0]
+    assert (top.kind, top.text, top.verification) == ("event", DOOR, "confirmed")
+    assert top.timestamp == 12.5
+    assert top.explanation == "c1"
+    assert outcome.found is True and outcome.degraded is False
+    assert top.score == 1.0
+    assert len(seen) == 1 and len(seen[0]) == 3
+    assert not any(Path(s).exists() for s in seen[0])  # temp sheets cleaned up
+
+
+def test_confirmed_events_come_first(scene, ai, settings):
+    ai.verify_reply = verdicts((1, False, None), (2, False, None), (3, True, None))
+    outcome = search_video("dog", VIDEO, 5, scene, ai, settings)
+    assert outcome.hits[0].text == DOG and outcome.hits[0].verification == "confirmed"
+    assert outcome.hits[0].timestamp == 52  # null timestamp -> window peak
+    assert [h.text for h in outcome.hits[1:3]] == [DOOR, CAR]
+    assert [h.verification for h in outcome.hits[1:3]] == ["possible", "possible"]
+
+
+def test_verify_rejects_all_not_found(scene, ai, settings):
+    ai.verify_reply = verdicts((1, False, None), (2, False, None), (3, False, None))
+    outcome = search_video("when was the door opened", VIDEO, 5, scene, ai, settings)
+    events = [h for h in outcome.hits if h.kind == "event"]
+    assert len(events) == 3 and all(h.verification == "possible" for h in events)
+    assert outcome.found is False
+    assert outcome.degraded is False
+
+
+def test_verify_timestamp_outside_window_clamped(scene, ai, settings):
+    ai.verify_reply = verdicts((1, True, 99.0), (2, True, -4))
+    hits = search_video("door", VIDEO, 5, scene, ai, settings).hits
+    by_text = {h.text: h for h in hits}
+    assert by_text[DOOR].timestamp == 14  # window [10, 14]
+    assert by_text[CAR].timestamp == 30  # window [30, 34]
+
+
+def test_verify_timestamp_snaps_to_sheet_frame(scene, ai, settings):
+    ai.verify_reply = verdicts((1, True, 12.4))
+    hits = search_video("door", VIDEO, 5, scene, ai, settings).hits
+    # Sheet for [9, 15] s keeps 9, 10, 10.5, 11.5, 12.5, 13.5, 14, 15 (no 12.0), so 12.4 -> 12.5
+    assert hits[0].timestamp == 12.5
+
+
+def test_verify_malformed_twice_degrades(scene, ai, settings):
+    ai.verify_reply = "I think candidate one, maybe"
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    assert ai.calls["verify"] == 2
+    assert outcome.degraded is True
+    assert all(h.verification == "unverified" for h in outcome.hits)
+    assert outcome.found is True  # rerank rule: DOOR scored 0.9 >= UNVERIFIED_MIN_SCORE
+    assert outcome.hits[0].text == DOOR
+
+
+def test_verify_malformed_once_then_valid(scene, ai, settings):
+    replies = iter(["garbage", verdicts((1, True, 12.0))])
+    ai.verify = lambda q, sheets: next(replies)
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    assert outcome.hits[0].verification == "confirmed" and outcome.degraded is False
+
+
+def test_verify_error_degrades_without_retry(scene, ai, settings):
+    ai.verify_reply = AIServiceError("vision model unavailable")
+    ai.rerank_scores = {DOOR: 0.1, CAR: 0.1, DOG: 0.1, SPEECH: 0.1}
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    assert ai.calls["verify"] == 1
+    assert outcome.degraded is True
+    assert outcome.found is False  # rerank rule, nothing above the thresholds
+
+
+def test_verify_quota_degrades(scene, ai, settings):
+    ai.verify_reply = QuotaExceededError("Groq daily limit reached, try again tomorrow or use another key")
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    assert outcome.degraded is True and outcome.found is True
+
+
+def test_verify_disabled_uses_rerank_threshold(scene, ai, settings):
+    settings.enable_verification = False
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    assert ai.calls["verify"] == 0
+    assert outcome.found is True and outcome.degraded is False
+    assert all(h.verification == "unverified" for h in outcome.hits)
+
+    ai.rerank_scores = {DOOR: 0.29, CAR: 0.2, DOG: 0.1, SPEECH: 0.29}
+    assert search_video("door", VIDEO, 5, scene, ai, settings).found is False
+
+
+def test_rerank_mode_found_rule(scene, ai, settings):
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings, mode="rerank")
+    assert ai.calls["verify"] == 0 and ai.calls["rewrite_query"] == 1
+    assert outcome.found is True
+    ai.rerank_scores = {}
+    assert search_video("door", VIDEO, 5, scene, ai, settings, mode="rerank").found is False
+
+
+def test_image_only_event_never_found_by_rerank_rule(db, ai, vec, settings):
+    db.upsert([visual(VIDEO, 5, "a red car", vec)])
+    ai.aliases["red car"] = "a red car"
+    outcome = search_video("red car", VIDEO, 3, db, ai, settings, mode="rerank")
+    assert outcome.hits and outcome.found is False
+
+
+def test_speech_not_sent_to_verify_and_passes_threshold(scene, ai, settings):
+    seen = capture_verify(ai)
+    ai.rerank_scores[SPEECH] = 0.8
+    ai.verify_reply = verdicts((1, False, None), (2, False, None), (3, False, None))
+    outcome = search_video("close the door", VIDEO, 5, scene, ai, settings)
+    assert len(seen) == 1 and len(seen[0]) == 3  # the three events, not the speech
+    assert outcome.found is True
+    speech = outcome.hits[0]
+    assert (speech.kind, speech.verification) == ("speech", "unverified")
+    assert [h.verification for h in outcome.hits[1:]] == ["possible"] * 3
+
+
+def test_verify_top_n_counts_events_only(scene, ai, settings):
+    seen = capture_verify(ai)
+    settings.verify_top_n = 2
+    ai.rerank_scores[SPEECH] = 0.95  # first in rerank order; must not take an event's slot
+    ai.verify_reply = verdicts((1, False, None), (2, False, None))
+    hits = search_video("door", VIDEO, 5, scene, ai, settings).hits
+    assert len(seen[0]) == 2
+    assert {h.text: h.verification for h in hits}[DOG] == "unverified"
+
+
+def test_candidate_without_frames_is_not_verified(scene, ai, settings):
+    seen = capture_verify(ai)
+    for frame in settings.frames_dir(VIDEO).glob("frame_*.jpg"):
+        t = (int(frame.stem.split("_")[-1]) - 1) / settings.analysis_fps
+        if 28 <= t <= 36:
+            frame.unlink()
+    ai.verify_reply = verdicts((1, False, None), (2, True, 52))
+    hits = search_video("door", VIDEO, 5, scene, ai, settings).hits
+    assert len(seen[0]) == 2
+    status = {h.text: h.verification for h in hits}
+    assert status == {DOG: "confirmed", DOOR: "possible", CAR: "unverified", SPEECH: "unverified"}
+
+
+def test_rewrite_failure_degrades(scene, ai, settings):
+    def boom(query):
+        raise AIServiceError("rewrite failed")
+
+    ai.rewrite_query = boom
+    ai.verify_reply = verdicts((1, True, 12.0))
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    assert outcome.degraded is True and outcome.found is True
+    assert outcome.hits[0].text == DOOR
+
+
+def test_rewrite_disabled_by_setting(scene, ai, settings):
+    settings.enable_query_rewrite = False
+    search_video("door", VIDEO, 5, scene, ai, settings, mode="rerank")
+    assert ai.calls["rewrite_query"] == 0
+
+
+def test_rerank_failure_degrades(scene, ai, settings):
+    ai.fail_rerank = True
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings, mode="rerank")
+    assert outcome.degraded is True and outcome.found is False
+
+
+def test_embedding_quota_propagates(scene, ai, settings):
+    def boom(texts, *, is_query=False):
+        raise QuotaExceededError("Jina free token balance used up, create a new free key at https://jina.ai")
+
+    ai.embed_texts = boom
+    with pytest.raises(QuotaExceededError):
+        search_video("door", VIDEO, 5, scene, ai, settings)
+
+
+def test_dense_mode_found_iff_hits(scene, db, ai, settings):
+    outcome = search_video("anything", VIDEO, 2, scene, ai, settings, mode="dense")
+    assert len(outcome.hits) == 2 and outcome.found is True
+    assert ai.calls["rewrite_query"] == 0 and ai.calls["verify"] == 0
+    assert all(h.verification == "unverified" for h in outcome.hits)
+    empty = search_video("anything", OTHER, 2, db, ai, settings, mode="dense")
+    assert empty.hits == [] and empty.found is False
+
+
+def test_hybrid_mode_found_iff_hits(scene, ai, settings):
+    outcome = search_video("door", VIDEO, 3, scene, ai, settings, mode="hybrid")
+    assert outcome.hits and outcome.found is True
+    assert ai.calls["rewrite_query"] == 0
+
+
+def test_indexed_until_passed_through(scene, ai, settings):
+    ai.verify_reply = verdicts((1, False, None))
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings, indexed_until=750.0)
+    assert outcome.indexed_until == 750.0
+    assert search_video("door", VIDEO, 5, scene, ai, settings).indexed_until is None
+
+
+def test_scores_rank_relative_over_final_order(scene, ai, settings):
+    ai.verify_reply = verdicts((3, True, 52))
+    hits = search_video("dog", VIDEO, 5, scene, ai, settings).hits
+    assert hits[0].text == DOG and hits[0].score == 1.0
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+    assert len({h.score for h in hits}) == len(hits)
+
+
+def test_static_no_motion_clip_not_found(db, ai, vec, settings):
+    """An empty room: only context windows (start == end == peak). Verify rejects them."""
+    db.upsert(
+        [
+            window(VIDEO, 0, 0, 0, "an empty room with a closed door", vec),
+            window(VIDEO, 60, 60, 60, "an empty room, nothing moves", vec),
+        ]
+    )
+    write_frames(settings, VIDEO, 61)
+    seen = capture_verify(ai)
+    ai.rerank_scores = {"an empty room with a closed door": 0.6}
+    ai.verify_reply = verdicts((1, False, None), (2, False, None))
+    outcome = search_video("when was the door opened", VIDEO, 5, db, ai, settings)
+    assert len(seen[0]) == 2
+    assert outcome.found is False
+    assert [h.verification for h in outcome.hits] == ["possible", "possible"]

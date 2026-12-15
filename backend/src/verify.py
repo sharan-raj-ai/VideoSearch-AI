@@ -1,8 +1,20 @@
-"""Parsing the vision model's verification verdicts."""
+"""The double-check: contact sheets for event candidates, one vision call, verdict parsing."""
 
 import json
 import re
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from loguru import logger
+
+from .ai_service import AIProvider, AIServiceError
+from .config import Settings
+from .contact_sheet import _pick_evenly, make_contact_sheet
+from .video_processor import frames_between
+
+SHEET_MARGIN = 1.0  # seconds of frames shown either side of a window
+VERIFY_ATTEMPTS = 2  # one retry when the reply can't be parsed
 
 _FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
@@ -74,3 +86,68 @@ def parse_verdicts(raw: str, n: int) -> list[Verdict] | None:
     if not found:
         return None
     return [found.get(i) or Verdict(i, False, None, "") for i in range(1, n + 1)]
+
+
+def _confirmed_time(verdict: Verdict, cand: dict, sheet_times: list[float]) -> float:
+    """The jump point: the model's time snapped to the nearest sheet frame (or the peak), inside the window."""
+    start, end = float(cand["start"]), float(cand["end"])
+    if verdict.timestamp is None:
+        t = cand.get("peak")
+        t = float(t) if t is not None else start
+    else:
+        t = min(sheet_times, key=lambda s: abs(s - verdict.timestamp))
+    return min(max(t, start), end)
+
+
+def verify_candidates(
+    question: str, candidates: list[dict], ai: AIProvider, settings: Settings, video_id: str
+) -> dict[str, Verdict] | None:
+    """
+    Double-check event candidates in one vision call, one contact sheet each.
+
+    Returns verdicts keyed by candidate id (confirmed ones carry the clamped jump point),
+    `{}` when no candidate has frames on disk (nothing to ask), or None when the call
+    failed or its reply was unusable twice.
+    """
+    frames_dir = settings.frames_dir(video_id)
+    with tempfile.TemporaryDirectory(prefix="sheets-") as tmp:
+        sent: list[tuple[dict, list[float]]] = []
+        sheets: list[str] = []
+        for cand in candidates:
+            start, end = float(cand["start"]), float(cand["end"])
+            frames = frames_between(frames_dir, start - SHEET_MARGIN, end + SHEET_MARGIN, settings.analysis_fps)
+            if not frames:
+                logger.info("No stored frames for {}-{}s; left unverified", start, end)
+                continue
+            chosen = _pick_evenly(frames, settings.sheet_max_frames)
+            try:
+                path = make_contact_sheet(chosen, Path(tmp) / f"sheet_{len(sheets) + 1}.jpg", settings.sheet_max_frames)
+            except (OSError, ValueError) as exc:
+                logger.warning("Contact sheet failed for {}-{}s: {}", start, end, exc)
+                continue
+            sent.append((cand, [t for t, _ in chosen]))
+            sheets.append(str(path))
+        if not sheets:
+            return {}
+
+        parsed = None
+        for attempt in range(VERIFY_ATTEMPTS):
+            try:
+                raw = ai.verify(question, sheets)
+            except AIServiceError as exc:
+                logger.warning("Verification failed, results stay unverified: {}", exc)
+                return None
+            parsed = parse_verdicts(raw, len(sheets))
+            if parsed is not None:
+                break
+            logger.warning("Unusable verification reply (attempt {}/{})", attempt + 1, VERIFY_ATTEMPTS)
+        if parsed is None:
+            return None
+
+    result: dict[str, Verdict] = {}
+    for verdict in parsed:
+        cand, times = sent[verdict.candidate - 1]
+        if verdict.match:
+            verdict = replace(verdict, timestamp=_confirmed_time(verdict, cand, times))
+        result[cand["id"]] = verdict
+    return result
