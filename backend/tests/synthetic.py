@@ -87,3 +87,26 @@ def ellipse(box: tuple[int, int, int, int]) -> Callable[[ImageDraw.ImageDraw], N
 
 def rect(box: tuple[int, int, int, int]) -> Callable[[ImageDraw.ImageDraw], None]:
     return lambda d: d.rectangle(box, fill=(10, 10, 10))
+
+
+def make_moving_frames(
+    tmp: Path,
+    n: int,
+    size: tuple[int, int] = (768, 432),
+    shift: int = 20,
+    cut_at: float | None = None,
+    fps: float = 2.0,
+) -> list[tuple[float, str]]:
+    """Frames of a camera panning `shift` px per frame; dark before `cut_at`, bright from it on."""
+    tmp = Path(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    base = textured_background(size).astype(np.float32)
+    out = []
+    for i in range(n):
+        t = i / fps
+        arr = np.roll(base, shift * i, axis=1)
+        arr = arr * 0.4 if cut_at is not None and t < cut_at else arr * 1.2 + 20
+        path = tmp / f"frame_{i + 1:05d}.jpg"
+        Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).save(path, quality=95)
+        out.append((t, str(path)))
+    return out

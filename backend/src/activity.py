@@ -103,3 +103,56 @@ def static_windows(times: list[float], grays: list[np.ndarray], duration: float,
                 windows.append(Window(t, t, t, 0.0, context=True))
                 t += s.context_every
     return sorted(windows, key=lambda w: (w.start, w.end))
+
+
+HIST_BINS = 32
+
+
+def _hist(gray: np.ndarray) -> np.ndarray:
+    h, _ = np.histogram(gray, bins=HIST_BINS, range=(0, 256))
+    return h / max(h.sum(), 1)
+
+
+def _hist_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """L1 distance between normalised 32-bin histograms (0..2)."""
+    return float(np.abs(_hist(a) - _hist(b)).sum())
+
+
+def moving_windows(times: list[float], grays: list[np.ndarray], duration: float, s: Settings) -> list[Window]:
+    """Cut at shot changes, then split each shot into pieces of moving_max_window or less."""
+    starts = [0.0]
+    for i in range(1, len(grays)):
+        if _hist_distance(grays[i - 1], grays[i]) > s.shot_cut_threshold:
+            starts.append(times[i])
+    ends = starts[1:] + [duration]
+    windows: list[Window] = []
+    for a, b in zip(starts, ends):
+        a = min(max(a, 0.0), duration)
+        b = min(max(b, a), duration)
+        n = max(1, int(np.ceil((b - a) / s.moving_max_window - EPS)))
+        step = (b - a) / n
+        for k in range(n):
+            ps = a + k * step
+            pe = b if k == n - 1 else a + (k + 1) * step
+            windows.append(Window(ps, pe, (ps + pe) / 2, 0.0))
+    return windows
+
+
+def apply_budget(windows: list[Window], max_events: int, duration: float) -> tuple[list[Window], float]:
+    """Keep the first max_events windows in time order; report how far the video is covered."""
+    ordered = sorted(windows, key=lambda w: (w.start, w.end))
+    if len(ordered) <= max_events:
+        return ordered, duration
+    kept = ordered[:max_events]
+    return kept, kept[-1].end
+
+
+def find_windows(
+    frames: list[tuple[float, str]], duration: float, s: Settings
+) -> tuple[Literal["static", "moving"], list[Window], float]:
+    times = [t for t, _ in frames]
+    grays = [load_gray(p) for _, p in frames]
+    mode = classify_camera(grays, s.motion_pixel_delta)
+    build = static_windows if mode == "static" else moving_windows
+    windows, indexed_until = apply_budget(build(times, grays, duration, s), s.max_events_per_video, duration)
+    return mode, windows, indexed_until

@@ -1,7 +1,16 @@
 import numpy as np
 from PIL import Image
 
-from src.activity import Window, classify_camera, load_gray, static_windows
+from src.activity import (
+    Window,
+    _hist_distance,
+    apply_budget,
+    classify_camera,
+    find_windows,
+    load_gray,
+    moving_windows,
+    static_windows,
+)
 from src.config import Settings
 from src.video_processor import VideoProcessor
 from tests import synthetic
@@ -115,3 +124,64 @@ def test_make_video_smoke(tmp_path):
     frames = VideoProcessor(s).extract_frames(video, tmp_path / "out")
     assert len(frames) >= 7
     assert frames[0][0] == 0.0
+
+
+def _moving(tmp_path, n, cut_at=None):
+    frames = synthetic.make_moving_frames(tmp_path / "m", n, cut_at=cut_at)
+    return [t for t, _ in frames], [load_gray(p) for _, p in frames]
+
+
+def _settings(tmp_path, **kw):
+    return Settings(groq_api_key="x", jina_api_key="x", data_dir=tmp_path, **kw)
+
+
+def test_shot_cut_splits(tmp_path):
+    times, grays = _moving(tmp_path, 24, cut_at=6.0)
+    wins = moving_windows(times, grays, 12.0, _settings(tmp_path))
+    assert not any(w.start < 6.0 - 1e-6 and w.end > 6.0 + 1e-6 for w in wins)
+    assert any(abs(w.end - 6.0) < 1e-6 for w in wins)
+    assert any(abs(w.start - 6.0) < 1e-6 for w in wins)
+    dists = [_hist_distance(a, b) for a, b in zip(grays, grays[1:])]
+    print("cut distance", dists[11], "max within shot", max(d for i, d in enumerate(dists) if i != 11))
+
+
+def test_moving_pieces_max_6s(tmp_path):
+    times, grays = _moving(tmp_path, 60)
+    wins = moving_windows(times, grays, 30.0, _settings(tmp_path))
+    assert all(w.end - w.start <= 6.0 + 1e-6 for w in wins)
+    assert wins[0].start == 0.0 and abs(wins[-1].end - 30.0) < 1e-6
+    for a, b in zip(wins, wins[1:]):
+        assert abs(a.end - b.start) < 1e-6
+    for w in wins:
+        assert abs(w.peak - (w.start + w.end) / 2) < 1e-6
+
+
+def test_moving_single_frame_and_empty(tmp_path):
+    times, grays = _moving(tmp_path, 1)
+    wins = moving_windows(times, grays, 0.4, _settings(tmp_path))
+    assert len(wins) == 1 and 0.0 <= wins[0].start <= wins[0].end <= 0.4
+    assert moving_windows([], [], 0.0, _settings(tmp_path)) == [Window(0.0, 0.0, 0.0, 0.0)]
+
+
+def test_budget_truncates_in_time_order():
+    windows = [Window(i, i + 1.0, i + 0.5, 0.0) for i in range(100)]
+    kept, until = apply_budget(windows, 80, 100.0)
+    assert kept == windows[:80] and until == windows[79].end
+
+
+def test_budget_no_truncation_returns_duration():
+    windows = [Window(i, i + 1.0, i + 0.5, 0.0) for i in range(10)]
+    kept, until = apply_budget(windows, 80, 42.0)
+    assert kept == windows and until == 42.0
+
+
+def test_find_windows_static_and_moving(tmp_path):
+    s = _settings(tmp_path)
+    ev = [(5.0, synthetic.ellipse((400, 300, 445, 330)), 6.0)]
+    frames = synthetic.make_frames(tmp_path / "s", 30, events=ev)
+    mode, wins, until = find_windows(frames, 15.0, s)
+    assert mode == "static" and until == 15.0 and any(not w.context for w in wins)
+
+    frames = synthetic.make_moving_frames(tmp_path / "mv", 24)
+    mode, wins, until = find_windows(frames, 12.0, s)
+    assert mode == "moving" and until == 12.0 and all(w.end - w.start <= 6.0 + 1e-6 for w in wins)
