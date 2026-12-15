@@ -1,161 +1,143 @@
 """
-Background Worker for Video Processing
+Background indexing job (run by an RQ worker).
 
-This module contains the actual video processing logic that runs
-in the background via Redis Queue.
+Pipeline per video:
+1. Probe the file.
+2. Sample frames, drop near-duplicates, make thumbnails.
+3. Embed kept frames in batches (optionally caption them for keyword search).
+4. Transcribe audio in chunks, embed the segments.
+5. Store everything in Qdrant.
 """
 
-import os
-import shutil
+from collections.abc import Callable
 from pathlib import Path
+
 from loguru import logger
 
-from .config import get_settings
-from .video_processor import get_video_processor, VideoProcessingError
-from .ai_service import get_ai_service, AIServiceError
-from .vector_db import get_vector_db, VectorDBError
-from .job_queue import get_job_queue
+from .ai_service import AIProvider, AIServiceError
+from .config import Settings, get_settings
+from .vector_db import Moment, VectorDB
+from .video_processor import VideoProcessor
+
+ProgressFn = Callable[[float, str], None]
 
 
-def process_video(video_id: str, video_path: str) -> None:
-    """
-    Process a video for semantic search indexing.
-    
-    This function:
-    1. Validates the video
-    2. Extracts frames at configured FPS
-    3. Generates embeddings for each frame
-    4. Extracts and transcribes audio
-    5. Generates embeddings for transcript segments
-    6. Indexes everything in Qdrant
-    
-    Args:
-        video_id: Unique video ID
-        video_path: Path to video file
-    """
-    settings = get_settings()
-    job_queue = get_job_queue()
-    video_processor = get_video_processor()
-    ai_service = get_ai_service()
-    vector_db = get_vector_db()
-    
-    # Create temp directory for this video
-    temp_dir = settings.temp_dir / video_id
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    
+def _noop(_: float, __: str) -> None:
+    return None
+
+
+def index_video(
+    video_id: str,
+    video_path: str,
+    *,
+    ai: AIProvider,
+    db: VectorDB,
+    processor: VideoProcessor,
+    settings: Settings | None = None,
+    progress: ProgressFn = _noop,
+) -> dict:
+    """Index one video. Returns counts. Raises on fatal errors."""
+    settings = settings or get_settings()
+    work_dir = settings.temp_dir / video_id
     try:
-        logger.info(f"Starting video processing: {video_id}")
-        job_queue.update_job_progress(video_id, 0.05, status="processing")
-        
-        # Step 1: Validate video
-        logger.info("Step 1: Validating video...")
-        metadata = video_processor.validate_video(video_path)
-        job_queue.update_job_progress(video_id, 0.1, status="processing")
-        
-        # Step 2: Extract frames
-        logger.info("Step 2: Extracting frames...")
-        frames = video_processor.extract_frames(
+        progress(0.05, "probing")
+        meta = processor.probe(video_path)
+
+        progress(0.10, "sampling frames")
+        frames, sampled = processor.distinct_frames(video_path, work_dir / "frames")
+
+        visual: list[Moment] = []
+        batch = settings.embedding_batch_size
+        for start in range(0, len(frames), batch):
+            chunk = frames[start : start + batch]
+            vectors = ai.embed_images([path for _, path in chunk])
+            for (timestamp, path), vector in zip(chunk, vectors):
+                caption = None
+                if settings.enable_frame_captions:
+                    try:
+                        caption = ai.caption_image(path)
+                    except AIServiceError as exc:
+                        logger.warning("Caption failed at {}s: {}", timestamp, exc)
+                thumb = processor.make_thumbnail(path, settings.thumbnails_dir / f"{video_id}_{timestamp:.2f}.jpg")
+                visual.append(
+                    Moment(
+                        video_id=video_id,
+                        type="visual",
+                        timestamp=timestamp,
+                        embedding=vector,
+                        text=caption,
+                        thumbnail=thumb,
+                    )
+                )
+            db.upsert(visual[-len(chunk) :])
+            progress(0.10 + 0.55 * min(1.0, (start + len(chunk)) / max(1, len(frames))), "indexing frames")
+
+        audio: list[Moment] = []
+        if meta["has_audio"]:
+            progress(0.70, "transcribing audio")
+            for offset, chunk_path in processor.extract_audio_chunks(video_path, work_dir / "audio"):
+                segments = ai.transcribe(chunk_path)
+                if not segments:
+                    continue
+                vectors = ai.embed_texts([s["text"] for s in segments])
+                audio.extend(
+                    Moment(
+                        video_id=video_id,
+                        type="audio",
+                        timestamp=round(offset + s["start"], 2),
+                        end=round(offset + s["end"], 2),
+                        text=s["text"],
+                        embedding=v,
+                    )
+                    for s, v in zip(segments, vectors)
+                )
+            db.upsert(audio)
+
+        progress(1.0, "completed")
+        stats = {
+            "frames_sampled": sampled,
+            "frames_indexed": len(visual),
+            "segments_indexed": len(audio),
+            "duration": meta["duration"],
+        }
+        logger.info("Indexed video {}: {}", video_id, stats)
+        return stats
+    finally:
+        processor.cleanup(work_dir)
+
+
+def process_video(video_id: str, video_path: str) -> dict:
+    """RQ entry point: wires real services and reports progress to Redis."""
+    from .ai_service import get_ai_service
+    from .job_queue import get_job_queue
+    from .vector_db import get_vector_db
+
+    queue = get_job_queue()
+
+    def report(fraction: float, stage: str) -> None:
+        queue.update_job_progress(video_id, fraction, stage=stage)
+
+    try:
+        stats = index_video(
+            video_id,
             video_path,
-            str(temp_dir / "frames")
+            ai=get_ai_service(),
+            db=get_vector_db(),
+            processor=VideoProcessor(),
+            progress=report,
         )
-        total_frames = len(frames)
-        job_queue.update_job_progress(
-            video_id, 0.2,
-            frames_processed=0,
-            total_frames=total_frames
-        )
-        
-        # Step 3: Generate frame embeddings
-        logger.info(f"Step 3: Generating embeddings for {total_frames} frames...")
-        frames_indexed = 0
-        
-        for timestamp, frame_path in frames:
-            try:
-                # Generate embedding
-                embedding = ai_service.get_image_embedding(frame_path)
-                
-                # Generate thumbnail
-                thumbnail_name = f"{video_id}_{timestamp:.1f}.jpg"
-                thumbnail_path = settings.thumbnails_dir / thumbnail_name
-                video_processor.generate_thumbnail(
-                    video_path,
-                    timestamp,
-                    str(thumbnail_path)
-                )
-                
-                # Index in vector DB
-                vector_db.index_frame(
-                    video_id=video_id,
-                    timestamp=timestamp,
-                    embedding=embedding,
-                    thumbnail_path=str(thumbnail_path)
-                )
-                
-                frames_indexed += 1
-                progress = 0.2 + (0.5 * frames_indexed / total_frames)
-                job_queue.update_job_progress(
-                    video_id, progress,
-                    frames_processed=frames_indexed,
-                    total_frames=total_frames
-                )
-                
-            except (AIServiceError, VectorDBError) as e:
-                logger.warning(f"Failed to process frame at {timestamp}s: {e}")
-                continue
-        
-        logger.info(f"Indexed {frames_indexed}/{total_frames} frames")
-        
-        # Step 4: Extract and transcribe audio (if available)
-        if metadata.get("has_audio", False):
-            logger.info("Step 4: Processing audio...")
-            job_queue.update_job_progress(video_id, 0.75, status="processing")
-            
-            try:
-                audio_path = video_processor.extract_audio(
-                    video_path,
-                    str(temp_dir)
-                )
-                
-                if audio_path:
-                    # Transcribe
-                    segments = ai_service.transcribe_audio(audio_path)
-                    logger.info(f"Got {len(segments)} transcript segments")
-                    
-                    # Index each segment
-                    for segment in segments:
-                        try:
-                            embedding = ai_service.get_text_embedding(segment["text"])
-                            vector_db.index_transcript(
-                                video_id=video_id,
-                                start_time=segment["start"],
-                                end_time=segment["end"],
-                                text=segment["text"],
-                                embedding=embedding
-                            )
-                        except (AIServiceError, VectorDBError) as e:
-                            logger.warning(f"Failed to index transcript segment: {e}")
-                            continue
-                    
-            except (VideoProcessingError, AIServiceError) as e:
-                logger.warning(f"Audio processing failed: {e}")
-        else:
-            logger.info("Step 4: Skipping audio (no audio track)")
-        
-        # Step 5: Cleanup and complete
-        logger.info("Step 5: Cleaning up...")
-        video_processor.cleanup_temp_files(str(temp_dir))
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        
-        # Get final stats
-        stats = vector_db.get_video_stats(video_id)
-        logger.info(f"Video processing complete: {stats}")
-        
-        job_queue.mark_job_complete(video_id)
-        
-    except Exception as e:
-        logger.exception(f"Video processing failed: {e}")
-        job_queue.mark_job_failed(video_id, str(e))
-        
-        # Cleanup on failure
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        queue.mark_job_complete(video_id, stats)
+        return stats
+    except Exception as exc:
+        logger.exception("Indexing failed for {}", video_id)
+        queue.mark_job_failed(video_id, str(exc))
         raise
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import sys
+
+    if len(sys.argv) != 3:
+        print("usage: python -m src.worker VIDEO_ID VIDEO_PATH")
+        sys.exit(2)
+    print(process_video(sys.argv[1], str(Path(sys.argv[2]).resolve())))

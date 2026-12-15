@@ -1,104 +1,109 @@
 """
-Configuration Management for Semantic Video Search
+Configuration for VideoSearch AI.
 
-Loads and validates environment variables with sensible defaults.
-Uses pydantic-settings for type-safe configuration.
+All settings come from environment variables (or backend/.env).
+Only two free API keys are required: GROQ_API_KEY and JINA_API_KEY.
 """
 
-import os
-from pathlib import Path
 from functools import lru_cache
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
-    
-    # ===========================================
-    # API Keys (Free Tier Stack)
-    # ===========================================
-    huggingface_api_key: str = Field(..., description="Hugging Face API Key")
-    groq_api_key: str = Field(..., description="Groq API Key")
-    jina_api_key: str = Field(..., description="Jina AI API Key")
-    
-    # ===========================================
-    # Infrastructure
-    # ===========================================
-    qdrant_host: str = Field(default="localhost", description="Qdrant server host")
-    qdrant_port: int = Field(default=6333, description="Qdrant server port")
-    redis_host: str = Field(default="localhost", description="Redis server host")
-    redis_port: int = Field(default=6380, description="Redis server port")
-    
-    # ===========================================
-    # Application Settings
-    # ===========================================
-    max_video_size_mb: int = Field(default=500, description="Max video size in MB")
-    frame_extraction_fps: float = Field(default=1.0, description="Frames per second to extract")
-    min_search_score: float = Field(default=0.15, description="Minimum search score threshold")
-    
-    # ===========================================
-    # Logging
-    # ===========================================
-    log_level: str = Field(default="INFO", description="Logging level")
-    
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore"
+
+    # --- API keys (both have free tiers, no card needed) ---
+    groq_api_key: str = Field(default="", description="Groq API key (transcription + optional captions)")
+    jina_api_key: str = Field(default="", description="Jina AI API key (embeddings + reranker)")
+
+    # --- Models (override if a provider renames or retires a model) ---
+    embedding_model: str = Field(default="jina-embeddings-v5-omni-small")
+    embedding_dimension: int = Field(default=1024)
+    rerank_model: str = Field(default="jina-reranker-v3.5")
+    transcription_model: str = Field(default="whisper-large-v3-turbo")
+    caption_model: str = Field(default="meta-llama/llama-4-scout-17b-16e-instruct")
+
+    # --- Pipeline behaviour ---
+    frame_extraction_fps: float = Field(default=1.0, gt=0, le=5)
+    frame_dedup_threshold: int = Field(
+        default=6,
+        ge=0,
+        le=64,
+        description="Max Hamming distance (of 64) at which a frame counts as a near-duplicate of the last kept frame",
     )
-    
-    # ===========================================
-    # Paths (computed at runtime)
-    # ===========================================
-    @property
-    def base_dir(self) -> Path:
-        """Base directory of the backend."""
-        return Path(__file__).parent.parent
-    
+    frame_max_gap_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        description="Keep at least one frame this often, even in static scenes",
+    )
+    enable_frame_captions: bool = Field(
+        default=False,
+        description="Caption kept frames with a vision LLM (keyword search + reranking for visuals)",
+    )
+    enable_rerank: bool = Field(default=True)
+    embedding_batch_size: int = Field(default=8, ge=1, le=64)
+    audio_chunk_seconds: int = Field(default=600, ge=60, description="Length of each audio chunk sent to Whisper")
+
+    # --- Infrastructure ---
+    qdrant_url: str = Field(default="http://localhost:6333")
+    collection_name: str = Field(default="video_moments_v2")
+    redis_url: str = Field(default="redis://localhost:6380/0")
+    cors_origins: Annotated[list[str], NoDecode] = Field(default=["http://localhost:3000"])
+
+    data_dir: Path = Field(
+        default=Path(__file__).resolve().parent.parent / "data",
+        description="Where uploads, thumbnails and temp files live",
+    )
+
+    # --- Limits ---
+    max_video_size_mb: int = Field(default=500, gt=0)
+
+    log_level: str = Field(default="INFO")
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _split_origins(cls, value):
+        if isinstance(value, str):
+            return [o.strip() for o in value.split(",") if o.strip()]
+        return value
+
+    # --- Paths ---
+    def _dir(self, name: str) -> Path:
+        path = self.data_dir / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
     @property
     def upload_dir(self) -> Path:
-        """Directory for uploaded videos."""
-        path = self.base_dir / "uploads"
-        path.mkdir(exist_ok=True)
-        return path
-    
+        return self._dir("uploads")
+
     @property
     def temp_dir(self) -> Path:
-        """Directory for temporary processing files."""
-        path = self.base_dir / "temp"
-        path.mkdir(exist_ok=True)
-        return path
-    
+        return self._dir("temp")
+
     @property
     def thumbnails_dir(self) -> Path:
-        """Directory for video thumbnails."""
-        path = self.base_dir / "thumbnails"
-        path.mkdir(exist_ok=True)
-        return path
+        return self._dir("thumbnails")
+
+    def missing_keys(self) -> list[str]:
+        """Names of required API keys that are not set."""
+        missing = []
+        if not self.groq_api_key:
+            missing.append("GROQ_API_KEY")
+        if not self.jina_api_key:
+            missing.append("JINA_API_KEY")
+        return missing
 
 
-@lru_cache()
+@lru_cache
 def get_settings() -> Settings:
-    """
-    Get cached settings instance.
-    Using lru_cache ensures we only load settings once.
-    """
     return Settings()
 
 
-# ===========================================
-# Constants
-# ===========================================
-
-# Qdrant collection name for video embeddings
-COLLECTION_NAME = "video_embeddings"
-
-# Embedding dimension for Jina embeddings v3
-EMBEDDING_DIMENSION = 1024
-
-# Supported video formats
 SUPPORTED_VIDEO_FORMATS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
-
-# Batch size for embedding generation
-EMBEDDING_BATCH_SIZE = 10

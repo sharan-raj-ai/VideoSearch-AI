@@ -1,33 +1,11 @@
-# Byte-compiled / optimized / DLL files
+.env
+venv/
+.venv/
 __pycache__/
 *.py[cod]
-*$py.class
-
-# Virtual environments
-venv/
-env/
-.venv/
-
-# Environment variables
-.env
-
-# IDE
-.vscode/
-.idea/
-
-# Logs
-logs/
-*.log
-
-# Uploads and temp files
-uploads/
-temp/
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Test coverage
-.coverage
-htmlcov/
 .pytest_cache/
+.ruff_cache/
+.coverage
+data/
+logs/
+eval/queries.json

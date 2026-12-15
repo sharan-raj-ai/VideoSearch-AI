@@ -1,242 +1,234 @@
 """
-AI Service Module (Free Tier Stack - Groq Vision Update)
+AI provider clients (free tiers only).
 
-Handles AI/ML operations using free tier APIs:
-- Vision: Groq API (meta-llama/llama-4-scout-17b-16e-instruct)
-- Embeddings: Jina AI API (jina-embeddings-v3)
-- Audio: Groq API (whisper-large-v3)
+- Jina AI: one multimodal embedding model for frames *and* text, plus a reranker.
+- Groq: Whisper transcription and (optional) vision captions.
 
-Includes retry logic and graceful error handling.
+Everything goes through `AIService`, so tests can swap in a fake with the same methods.
 """
 
 import base64
-import time
-import json
+from collections.abc import Sequence
 from pathlib import Path
-from typing import List, Optional, Tuple, Dict, Any
+from typing import Protocol
+
 import httpx
 from loguru import logger
-from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
-from .config import get_settings, EMBEDDING_BATCH_SIZE
+from .config import Settings, get_settings
+
+JINA_EMBED_URL = "https://api.jina.ai/v1/embeddings"
+JINA_RERANK_URL = "https://api.jina.ai/v1/rerank"
+GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 
 class AIServiceError(Exception):
-    """Raised when AI service operations fail."""
-    pass
+    """Raised when a provider call fails after retries."""
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Retry network errors, rate limits (429) and provider 5xx errors, not bad requests."""
+    if isinstance(exc, httpx.RequestError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return False
+
+
+_retry = retry(
+    retry=retry_if_exception(_is_retryable),
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=2, min=2, max=60),
+    reraise=True,
+)
+
+
+class AIProvider(Protocol):
+    """The interface the pipeline depends on. Implemented by AIService and by test fakes."""
+
+    def embed_texts(self, texts: Sequence[str], *, is_query: bool = False) -> list[list[float]]: ...
+
+    def embed_images(self, image_paths: Sequence[str]) -> list[list[float]]: ...
+
+    def rerank(self, query: str, documents: Sequence[str]) -> list[float]: ...
+
+    def transcribe(self, audio_path: str) -> list[dict]: ...
+
+    def caption_image(self, image_path: str) -> str: ...
 
 
 class AIService:
-    """
-    Handles AI operations using free tier cloud APIs.
-    """
-    
-    def __init__(self):
-        self.settings = get_settings()
-        self.http_client = httpx.Client(timeout=60.0)
-        logger.info("AI Service initialized with Free Tier Stack (Groq Vision/Audio + Jina)")
-        
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError))
-    )
-    def get_image_embedding(self, image_path: str) -> List[float]:
-        """
-        Generate embedding for an image.
-        1. Get detailed description using Groq Llama 4 Scout (Vision)
-        2. Embed description using Jina AI
-        """
-        path = Path(image_path)
-        if not path.exists():
-            raise AIServiceError(f"Image not found: {image_path}")
-            
-        try:
-            # Step 1: Get Description from Groq Vision
-            description = self._get_image_description_groq(image_path)
-            
-            # Step 2: Embed Description with Jina
-            return self.get_text_embedding(description)
-            
-        except Exception as e:
-            logger.error(f"Image processed failed for {image_path}: {e}")
-            raise AIServiceError(f"Failed to process image: {e}")
+    """Real provider calls over HTTP."""
 
-    def _get_image_description_groq(self, image_path: str) -> str:
-        """Get image description using Groq Vision (Llama 4 Scout)."""
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        
-        with open(image_path, "rb") as f:
-            base64_image = base64.b64encode(f.read()).decode("utf-8")
-        
-        payload = {
-            "model": "meta-llama/llama-4-scout-17b-16e-instruct",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Describe this image in detail, focusing on the main subjects, actions, and environment."},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
-                    ]
-                }
-            ],
-            "max_tokens": 300
-        }
-        
-        headers = {
-            "Authorization": f"Bearer {self.settings.groq_api_key}",
-            "Content-Type": "application/json"
-        }
-        
-        try:
-            response = self.http_client.post(url, headers=headers, json=payload, timeout=30.0)
-            response.raise_for_status()
-            result = response.json()
-            return result["choices"][0]["message"]["content"]
-            
-        except Exception as e:
-            logger.error(f"Groq Vision failed: {e}")
-            # Fallback to Jina embedding of empty string or generic placeholder is bad.
-            # But better to fail here so we know vision is broken.
-            raise e
+    def __init__(self, settings: Settings | None = None, client: httpx.Client | None = None):
+        self.settings = settings or get_settings()
+        self.http = client or httpx.Client(timeout=httpx.Timeout(120.0, connect=10.0))
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError))
-    )
-    def get_text_embedding(self, text: str) -> List[float]:
-        """Generate embedding using Jina AI."""
-        if not text or not text.strip():
-            raise AIServiceError("Cannot embed empty text")
-            
-        url = "https://api.jina.ai/v1/embeddings"
-        headers = {
-            "Authorization": f"Bearer {self.settings.jina_api_key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": "jina-embeddings-v3",
-            "task": "retrieval.passage",
-            "dimensions": 1024,
-            "late_chunking": False,
-            "embedding_type": "float",
-            "input": [text]
-        }
-        
-        try:
-            response = self.http_client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
-            data = response.json()
-            return data["data"][0]["embedding"]
-        except Exception as e:
-            logger.error(f"Jina embedding failed: {e}")
-            raise AIServiceError(f"Failed to generate embedding: {e}")
+    # ---------- Jina ----------
 
-    def get_query_embedding(self, query: str) -> List[float]:
-        """Generate embedding for search query (optimized for retrieval)."""
-        if not query or not query.strip():
-            raise AIServiceError("Cannot embed empty query")
-            
-        url = "https://api.jina.ai/v1/embeddings"
-        headers = {
-            "Authorization": f"Bearer {self.settings.jina_api_key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": "jina-embeddings-v3",
-            "task": "retrieval.query", # Optimized task for queries
-            "dimensions": 1024,
-            "embedding_type": "float",
-            "input": [query]
-        }
-        
-        try:
-            response = self.http_client.post(url, headers=headers, json=payload)
-            response.raise_for_status()
-            data = response.json()
-            return data["data"][0]["embedding"]
-        except Exception as e:
-            logger.error(f"Query embedding failed: {e}")
-            raise AIServiceError(f"Failed to generate query embedding: {e}")
+    def _jina_headers(self) -> dict[str, str]:
+        if not self.settings.jina_api_key:
+            raise AIServiceError("JINA_API_KEY is not set (get a free key at https://jina.ai)")
+        return {"Authorization": f"Bearer {self.settings.jina_api_key}"}
 
-    def get_batch_image_embeddings(
-        self,
-        image_paths: List[str],
-        on_progress: Optional[callable] = None
-    ) -> List[Tuple[str, List[float]]]:
-        """Generate embeddings for multiple images with progress tracking."""
-        results = []
-        total = len(image_paths)
-        
-        for i, path in enumerate(image_paths):
+    @_retry
+    def _embed(self, inputs: list[dict[str, str]], task: str) -> list[list[float]]:
+        response = self.http.post(
+            JINA_EMBED_URL,
+            headers=self._jina_headers(),
+            json={
+                "model": self.settings.embedding_model,
+                "task": task,
+                "dimensions": self.settings.embedding_dimension,
+                "normalized": True,
+                "input": inputs,
+            },
+        )
+        response.raise_for_status()
+        data = sorted(response.json()["data"], key=lambda d: d.get("index", 0))
+        return [d["embedding"] for d in data]
+
+    def _embed_batched(self, inputs: list[dict[str, str]], task: str) -> list[list[float]]:
+        size = self.settings.embedding_batch_size
+        vectors: list[list[float]] = []
+        for start in range(0, len(inputs), size):
             try:
-                embedding = self.get_image_embedding(path)
-                results.append((path, embedding))
-            except Exception as e:
-                logger.warning(f"Skipping image {path}: {e}")
-                continue
-            
-            if on_progress:
-                on_progress(i + 1, total)
-            
-            # Gentle rate limiting
-            time.sleep(0.5) 
-            
-        return results
+                vectors.extend(self._embed(inputs[start : start + size], task))
+            except httpx.HTTPError as exc:
+                raise AIServiceError(f"Jina embedding failed: {exc}") from exc
+        return vectors
 
-    @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError))
-    )
-    def transcribe_audio(self, audio_path: str) -> List[dict]:
-        """Transcribe audio using Groq Whisper."""
-        path = Path(audio_path)
-        if not path.exists():
-            raise AIServiceError(f"Audio file not found: {audio_path}")
-            
-        url = "https://api.groq.com/openai/v1/audio/transcriptions"
-        headers = {
-            "Authorization": f"Bearer {self.settings.groq_api_key}"
-        }
-        
+    def embed_texts(self, texts: Sequence[str], *, is_query: bool = False) -> list[list[float]]:
+        clean = [t.strip() for t in texts]
+        if any(not t for t in clean):
+            raise AIServiceError("Cannot embed empty text")
+        task = "retrieval.query" if is_query else "retrieval.passage"
+        return self._embed_batched([{"text": t} for t in clean], task)
+
+    def embed_images(self, image_paths: Sequence[str]) -> list[list[float]]:
+        inputs = []
+        for path in image_paths:
+            encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+            inputs.append({"image": encoded})
+        return self._embed_batched(inputs, "retrieval.passage")
+
+    @_retry
+    def _rerank_call(self, query: str, documents: list[str]) -> dict:
+        response = self.http.post(
+            JINA_RERANK_URL,
+            headers=self._jina_headers(),
+            json={
+                "model": self.settings.rerank_model,
+                "query": query,
+                "documents": documents,
+                "top_n": len(documents),
+                "return_documents": False,
+            },
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
+        """Return one relevance score per document, in the original document order."""
+        if not documents:
+            return []
         try:
-            with open(path, "rb") as f:
-                files = {"file": (path.name, f, "audio/wav")}
-                data = {
-                    "model": "whisper-large-v3",
-                    "response_format": "verbose_json", # Needed for timestamps
-                    "temperature": 0.0
-                }
-                
-                # Note: httpx.post with files doesn't need content-type header, it sets it up
-                response = self.http_client.post(url, headers=headers, files=files, data=data)
-                response.raise_for_status()
-                result = response.json()
-                
-                # Parse Groq/Whisper verbose_json output to segments
-                segments = []
-                for seg in result.get("segments", []):
-                    segments.append({
-                        "start": seg["start"],
-                        "end": seg["end"],
-                        "text": seg["text"].strip()
-                    })
-                    
-                return segments
-                
-        except Exception as e:
-            logger.error(f"Transcription failed for {audio_path}: {e}")
-            raise AIServiceError(f"Failed to transcribe audio: {e}")
+            body = self._rerank_call(query, list(documents))
+        except httpx.HTTPError as exc:
+            raise AIServiceError(f"Jina rerank failed: {exc}") from exc
+        scores = [0.0] * len(documents)
+        for item in body.get("results", []):
+            scores[item["index"]] = float(item.get("relevance_score", item.get("score", 0.0)))
+        return scores
+
+    # ---------- Groq ----------
+
+    def _groq_headers(self) -> dict[str, str]:
+        if not self.settings.groq_api_key:
+            raise AIServiceError("GROQ_API_KEY is not set (get a free key at https://console.groq.com)")
+        return {"Authorization": f"Bearer {self.settings.groq_api_key}"}
+
+    @_retry
+    def _transcribe_call(self, audio_path: str) -> dict:
+        path = Path(audio_path)
+        with path.open("rb") as handle:
+            response = self.http.post(
+                GROQ_TRANSCRIBE_URL,
+                headers=self._groq_headers(),
+                files={"file": (path.name, handle, "audio/mpeg")},
+                data={
+                    "model": self.settings.transcription_model,
+                    "response_format": "verbose_json",
+                    "temperature": "0",
+                },
+            )
+        response.raise_for_status()
+        return response.json()
+
+    def transcribe(self, audio_path: str) -> list[dict]:
+        """Transcribe one audio file. Returns segments as {start, end, text}."""
+        try:
+            body = self._transcribe_call(audio_path)
+        except httpx.HTTPError as exc:
+            raise AIServiceError(f"Groq transcription failed: {exc}") from exc
+        segments = []
+        for seg in body.get("segments", []):
+            text = seg.get("text", "").strip()
+            if text:
+                segments.append({"start": float(seg["start"]), "end": float(seg["end"]), "text": text})
+        return segments
+
+    @_retry
+    def _caption_call(self, image_path: str) -> dict:
+        encoded = base64.b64encode(Path(image_path).read_bytes()).decode("ascii")
+        response = self.http.post(
+            GROQ_CHAT_URL,
+            headers=self._groq_headers(),
+            json={
+                "model": self.settings.caption_model,
+                "max_tokens": 120,
+                "temperature": 0,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Describe this video frame in one or two sentences for search: "
+                                    "main subjects, actions, setting, and any readable on-screen text."
+                                ),
+                            },
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}},
+                        ],
+                    }
+                ],
+            },
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def caption_image(self, image_path: str) -> str:
+        try:
+            body = self._caption_call(image_path)
+        except httpx.HTTPError as exc:
+            raise AIServiceError(f"Groq caption failed: {exc}") from exc
+        return body["choices"][0]["message"]["content"].strip()
 
 
-# Singleton instance
-_service: Optional[AIService] = None
+_service: AIService | None = None
+
 
 def get_ai_service() -> AIService:
-    """Get or create AIService instance."""
     global _service
     if _service is None:
         _service = AIService()
+        logger.info(
+            "AI service ready (embeddings: {}, reranker: {}, ASR: {})",
+            _service.settings.embedding_model,
+            _service.settings.rerank_model,
+            _service.settings.transcription_model,
+        )
     return _service

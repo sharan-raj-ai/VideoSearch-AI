@@ -1,203 +1,113 @@
-"""
-Job Queue Module
+"""Background jobs on Redis + RQ, with progress stored per video."""
 
-Handles background video processing using Redis Queue (RQ).
-Features:
-- Persistent job storage
-- Progress tracking
-- Error recovery
-"""
-
-import uuid
 import json
-from datetime import datetime
-from typing import Optional, Dict, Any
-from pathlib import Path
-from loguru import logger
+from datetime import UTC, datetime
+from typing import Any
+
 import redis
-from rq import Queue, Worker
+from loguru import logger
+from rq import Queue
 from rq.job import Job
 
-from .config import get_settings
+from .config import Settings, get_settings
+
+METADATA_TTL_SECONDS = 7 * 24 * 3600
 
 
 class JobQueueError(Exception):
-    """Raised when job queue operations fail."""
-    pass
+    """Raised when Redis is unavailable."""
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 class JobQueue:
-    """
-    Manages background video processing jobs.
-    
-    Uses Redis for persistence and RQ for job execution.
-    """
-    
-    def __init__(self):
-        self.settings = get_settings()
-        self.redis_conn = self._connect_redis()
-        self.queue = Queue(connection=self.redis_conn)
-    
-    def _connect_redis(self) -> redis.Redis:
-        """Establish connection to Redis."""
+    def __init__(self, settings: Settings | None = None, conn: redis.Redis | None = None):
+        self.settings = settings or get_settings()
         try:
-            conn = redis.Redis(
-                host=self.settings.redis_host,
-                port=self.settings.redis_port,
-                decode_responses=False
-            )
-            conn.ping()
-            logger.info(f"Connected to Redis at {self.settings.redis_host}:{self.settings.redis_port}")
-            return conn
-        except redis.ConnectionError as e:
-            raise JobQueueError(f"Failed to connect to Redis: {e}")
-    
-    def enqueue_video_processing(
-        self,
-        video_id: str,
-        video_path: str
-    ) -> str:
-        """
-        Enqueue a video for processing.
-        
-        Args:
-            video_id: Unique video ID
-            video_path: Path to video file
-            
-        Returns:
-            Job ID for tracking
-        """
+            self.redis = conn or redis.Redis.from_url(self.settings.redis_url)
+            self.redis.ping()
+        except redis.RedisError as exc:
+            raise JobQueueError(f"Redis unavailable at {self.settings.redis_url}: {exc}") from exc
+        self.queue = Queue("videos", connection=self.redis)
+
+    @staticmethod
+    def _key(video_id: str) -> str:
+        return f"job_metadata:{video_id}"
+
+    def _get(self, video_id: str) -> dict[str, Any] | None:
+        raw = self.redis.get(self._key(video_id))
+        return json.loads(raw) if raw else None
+
+    def _set(self, video_id: str, data: dict[str, Any]) -> None:
+        data["updated_at"] = _now()
+        self.redis.set(self._key(video_id), json.dumps(data), ex=METADATA_TTL_SECONDS)
+
+    def enqueue_video_processing(self, video_id: str, video_path: str) -> str:
         job = self.queue.enqueue(
-            'src.worker.process_video',
+            "src.worker.process_video",
             video_id,
             video_path,
-            job_timeout='1h',
-            job_id=f"video_{video_id}"
+            job_id=f"video_{video_id}",
+            job_timeout="2h",
+            result_ttl=86400,
         )
-        
-        # Store initial job metadata
-        self._set_job_metadata(video_id, {
-            "job_id": job.id,
-            "video_id": video_id,
-            "video_path": video_path,
-            "status": "pending",
-            "progress": 0.0,
-            "frames_processed": 0,
-            "total_frames": 0,
-            "created_at": datetime.utcnow().isoformat(),
-            "updated_at": datetime.utcnow().isoformat(),
-            "error": None
-        })
-        
-        logger.info(f"Enqueued video processing job: {job.id}")
+        self._set(
+            video_id,
+            {
+                "job_id": job.id,
+                "video_id": video_id,
+                "status": "pending",
+                "stage": "queued",
+                "progress": 0.0,
+                "created_at": _now(),
+                "error": None,
+                "stats": None,
+            },
+        )
+        logger.info("Queued video {}", video_id)
         return job.id
-    
-    def get_job_status(self, video_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Get the status of a processing job.
-        
-        Args:
-            video_id: Video ID to check
-            
-        Returns:
-            Job status dictionary or None if not found
-        """
-        metadata = self._get_job_metadata(video_id)
-        if not metadata:
-            return None
-        
-        # Update status from RQ job if available
-        job_id = metadata.get("job_id")
-        if job_id:
-            try:
-                job = Job.fetch(job_id, connection=self.redis_conn)
-                if job.is_failed:
-                    metadata["status"] = "failed"
-                    metadata["error"] = str(job.exc_info) if job.exc_info else "Unknown error"
-                elif job.is_finished:
-                    metadata["status"] = "completed"
-                    metadata["progress"] = 1.0
-                elif job.is_started:
-                    metadata["status"] = "processing"
-            except Exception:
-                pass  # Job not found in RQ
-        
-        return metadata
-    
-    def update_job_progress(
-        self,
-        video_id: str,
-        progress: float,
-        frames_processed: int = 0,
-        total_frames: int = 0,
-        status: str = "processing"
-    ) -> None:
-        """
-        Update job progress.
-        
-        Args:
-            video_id: Video ID
-            progress: Progress from 0.0 to 1.0
-            frames_processed: Number of frames processed
-            total_frames: Total frames to process
-            status: Current status
-        """
-        metadata = self._get_job_metadata(video_id) or {}
-        metadata.update({
-            "progress": progress,
-            "frames_processed": frames_processed,
-            "total_frames": total_frames,
-            "status": status,
-            "updated_at": datetime.utcnow().isoformat()
-        })
-        self._set_job_metadata(video_id, metadata)
-    
-    def mark_job_complete(self, video_id: str) -> None:
-        """Mark job as completed."""
-        self.update_job_progress(video_id, 1.0, status="completed")
-        logger.info(f"Job completed: {video_id}")
-    
+
+    def update_job_progress(self, video_id: str, progress: float, stage: str = "") -> None:
+        data = self._get(video_id) or {"video_id": video_id, "created_at": _now()}
+        data.update({"status": "processing", "progress": round(progress, 3), "stage": stage})
+        self._set(video_id, data)
+
+    def mark_job_complete(self, video_id: str, stats: dict[str, Any] | None = None) -> None:
+        data = self._get(video_id) or {"video_id": video_id, "created_at": _now()}
+        data.update({"status": "completed", "progress": 1.0, "stage": "completed", "stats": stats})
+        self._set(video_id, data)
+
     def mark_job_failed(self, video_id: str, error: str) -> None:
-        """Mark job as failed with error message."""
-        metadata = self._get_job_metadata(video_id) or {}
-        metadata.update({
-            "status": "failed",
-            "error": error,
-            "updated_at": datetime.utcnow().isoformat()
-        })
-        self._set_job_metadata(video_id, metadata)
-        logger.error(f"Job failed: {video_id} - {error}")
-    
-    def _get_job_metadata(self, video_id: str) -> Optional[Dict[str, Any]]:
-        """Get job metadata from Redis."""
-        key = f"job_metadata:{video_id}"
-        data = self.redis_conn.get(key)
-        if data:
-            return json.loads(data)
-        return None
-    
-    def _set_job_metadata(self, video_id: str, metadata: Dict[str, Any]) -> None:
-        """Store job metadata in Redis."""
-        key = f"job_metadata:{video_id}"
-        self.redis_conn.set(key, json.dumps(metadata))
-        # Set TTL of 24 hours
-        self.redis_conn.expire(key, 86400)
-    
-    def health_check(self) -> bool:
-        """Check if Redis is healthy."""
+        data = self._get(video_id) or {"video_id": video_id, "created_at": _now()}
+        data.update({"status": "failed", "stage": "failed", "error": error[:500]})
+        self._set(video_id, data)
+
+    def get_job_status(self, video_id: str) -> dict[str, Any] | None:
+        data = self._get(video_id)
+        if not data or data.get("status") in {"completed", "failed"}:
+            return data
+        # A worker that crashed hard never writes "failed"; trust RQ's view in that case.
         try:
-            self.redis_conn.ping()
-            return True
+            job = Job.fetch(data["job_id"], connection=self.redis)
+            if job.is_failed and data.get("status") != "failed":
+                data.update({"status": "failed", "error": "Worker crashed; see worker logs"})
         except Exception:
+            pass
+        return data
+
+    def health_check(self) -> bool:
+        try:
+            return bool(self.redis.ping())
+        except redis.RedisError:
             return False
 
 
-# Singleton instance
-_queue: Optional[JobQueue] = None
+_queue: JobQueue | None = None
 
 
 def get_job_queue() -> JobQueue:
-    """Get or create JobQueue instance."""
     global _queue
     if _queue is None:
         _queue = JobQueue()
