@@ -49,7 +49,11 @@ class FakeAI:
         self.transcripts: list[dict] = []
         self.rerank_scores: dict[str, float] = {}
         self.fail_rerank = False
-        self.calls: dict[str, int] = {"embed_texts": 0, "embed_images": 0, "transcribe": 0, "caption": 0}
+        self.calls: dict[str, int] = {"embed_texts": 0, "embed_images": 0, "transcribe": 0}
+        self.descriptions: dict[float, str] = {}
+        self.rewrites: dict[str, list[str]] = {}
+        self.verify_reply: str | Exception = '{"verdicts": []}'
+        self.calls.update({"describe_window": 0, "rewrite_query": 0, "verify": 0})
 
     def embed_texts(self, texts: Sequence[str], *, is_query: bool = False) -> list[list[float]]:
         self.calls["embed_texts"] += 1
@@ -68,9 +72,20 @@ class FakeAI:
         self.calls["transcribe"] += 1
         return list(self.transcripts)
 
-    def caption_image(self, image_path: str) -> str:
-        self.calls["caption"] += 1
-        return "a test frame"
+    def describe_window(self, frames: list[tuple[float, str]]) -> str:
+        self.calls["describe_window"] += 1
+        peak = frames[len(frames) // 2][0]
+        return self.descriptions.get(peak, f"a test event at {peak:.1f}s")
+
+    def rewrite_query(self, query: str) -> list[str]:
+        self.calls["rewrite_query"] += 1
+        return list(self.rewrites.get(query, []))
+
+    def verify(self, question: str, sheets: list[str]) -> str:
+        self.calls["verify"] += 1
+        if isinstance(self.verify_reply, Exception):
+            raise self.verify_reply
+        return self.verify_reply
 
 
 @pytest.fixture

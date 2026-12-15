@@ -285,3 +285,129 @@ def test_fast_mode_uses_short_http_timeout(settings):
     assert service.http.timeout.read == 10.0
     assert service.http.timeout.connect == 5.0
     assert AIService(settings=settings).http.timeout.read == 120.0
+
+
+# ---------- Groq vision/text methods ----------
+
+
+def _chat_reply(content):
+    return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+
+def _frame_files(tmp_path, n):
+    from PIL import Image
+
+    paths = []
+    for i in range(n):
+        p = tmp_path / f"w{i}.jpg"
+        Image.new("RGB", (64, 36), (i * 40, 0, 0)).save(p)
+        paths.append((12.0 + i, str(p)))
+    return paths
+
+
+def test_describe_window_sends_three_images(settings, tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return _chat_reply("  A person opens the door.  \n")
+
+    service = make_service(settings, handler)
+    text = service.describe_window(_frame_files(tmp_path, 3))
+    assert text == "A person opens the door."
+    assert seen["model"] == settings.groq_vision_model
+    parts = seen["messages"][0]["content"]
+    assert parts[0]["type"] == "text"
+    assert "Image 1 at 0:12.0" in parts[0]["text"]
+    assert "Image 3 at 0:14.0" in parts[0]["text"]
+    images = [p for p in parts if p["type"] == "image_url"]
+    assert len(images) == 3
+    assert images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+    assert service.usage()["groq_vision"] == 1
+
+
+def test_describe_window_empty_raises(settings, tmp_path):
+    service = make_service(settings, lambda r: _chat_reply("   "))
+    with pytest.raises(AIServiceError):
+        service.describe_window(_frame_files(tmp_path, 1))
+
+
+def test_rewrite_query_parses_and_filters(settings):
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return _chat_reply(
+            json.dumps({"queries": [" door opens ", "door opens", "the door", "a", "person at door", "x"]})
+        )
+
+    service = make_service(settings, handler)
+    result = service.rewrite_query("door opens")
+    assert result == ["the door", "a", "person at door"]
+    assert seen["model"] == settings.groq_text_model
+    assert seen["response_format"] == {"type": "json_object"}
+    assert service.usage()["groq_text"] == 1
+
+
+def test_rewrite_query_dedups_and_keeps_order(settings):
+    service = make_service(settings, lambda r: _chat_reply(json.dumps({"queries": ["b", "b", "a"]})))
+    assert service.rewrite_query("q") == ["b", "a"]
+
+
+def test_rewrite_query_empty_on_server_error(settings, monkeypatch):
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: None)
+    service = make_service(settings, lambda r: httpx.Response(500, text="boom"))
+    assert service.rewrite_query("door") == []
+
+
+def test_rewrite_query_empty_on_malformed(settings):
+    assert make_service(settings, lambda r: _chat_reply("not json")).rewrite_query("q") == []
+    assert make_service(settings, lambda r: _chat_reply('{"queries": "x"}')).rewrite_query("q") == []
+    assert make_service(settings, lambda r: _chat_reply('{"queries": [1, null]}')).rewrite_query("q") == []
+
+
+def test_rewrite_query_propagates_quota(settings):
+    def handler(request):
+        return httpx.Response(429, json={"error": {"message": "Rate limit reached ... per day (TPD)"}})
+
+    with pytest.raises(QuotaExceededError):
+        make_service(settings, handler).rewrite_query("q")
+
+
+def test_verify_sends_all_sheets_and_json_mode(settings, tmp_path):
+    from src.ai_service import VERIFY_PROMPT
+
+    sheets = []
+    for i in range(2):
+        p = tmp_path / f"s{i}.jpg"
+        p.write_bytes(b"\xff\xd8sheet")
+        sheets.append(str(p))
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return _chat_reply('{"verdicts": []}')
+
+    raw = make_service(settings, handler).verify("when was the door opened", sheets)
+    assert raw == '{"verdicts": []}'
+    assert seen["response_format"] == {"type": "json_object"}
+    parts = seen["messages"][0]["content"]
+    assert len([p for p in parts if p["type"] == "image_url"]) == 2
+    assert "when was the door opened" in parts[0]["text"]
+    assert VERIFY_PROMPT.split("{question}")[0] in parts[0]["text"]
+
+
+def test_verify_propagates_errors(settings, tmp_path, monkeypatch):
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: None)
+    p = tmp_path / "s.jpg"
+    p.write_bytes(b"x")
+    service = make_service(settings, lambda r: httpx.Response(500, text="boom"))
+    with pytest.raises(AIServiceError):
+        service.verify("q", [str(p)])
+
+
+def test_verify_prompt_contract():
+    from src.ai_service import VERIFY_PROMPT
+
+    for needle in ("1..n", "JSON", "verdicts", "candidate", "match", "timestamp", "explanation", "unsure"):
+        assert needle in VERIFY_PROMPT

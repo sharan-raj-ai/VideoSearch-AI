@@ -8,6 +8,7 @@ Everything goes through `AIService`, so tests can swap in a fake with the same m
 """
 
 import base64
+import json
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ from loguru import logger
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, stop_after_delay, wait_exponential
 
 from .config import Settings, get_settings
+from .contact_sheet import format_clock
 from .ratelimit import LimiterBusy, RateLimiter
 
 JINA_EMBED_URL = "https://api.jina.ai/v1/embeddings"
@@ -89,6 +91,30 @@ def _make_retrying(fast: bool) -> Retrying:
     )
 
 
+DESCRIBE_PROMPT = (
+    "These images are consecutive frames from a video clip, in time order. Describe what happens in "
+    "one or two plain sentences: who or what is visible, what they do, and any change such as a door "
+    "opening, an object being moved, a person entering or leaving. Mention visible text. "
+    "Do not guess beyond what is visible. Answer with the description only."
+)
+
+REWRITE_PROMPT = (
+    "A user searches their own video footage for an event. Rewrite the search query as 2 or 3 short "
+    "visual paraphrases that describe what a camera would literally show (people, objects, actions), "
+    "using different wording than the original. Answer only with JSON: "
+    '{{"queries": ["...", "..."]}}.\n\nQuery: {query}'
+)
+
+VERIFY_PROMPT = (
+    "You check whether video footage shows an event. Each image is a contact sheet for one candidate "
+    "time window. Candidates are numbered 1..n in image order. Each frame is labelled with its number "
+    "and time (m:ss.s). Question: {question}\n\n"
+    "For each candidate decide whether the event happens in its frames. Answer only with JSON: "
+    '{{"verdicts": [{{"candidate": 1, "match": true, "timestamp": 12.5, "explanation": "..."}}]}}. '
+    "`timestamp` is the label time, in seconds, of the frame where the event happens. "
+    "Set match to false when you are unsure."
+)
+
 USAGE_KEYS = ("groq_vision", "groq_text", "groq_whisper", "jina_embed_inputs", "jina_rerank", "jina_tokens")
 
 
@@ -102,6 +128,12 @@ class AIProvider(Protocol):
     def rerank(self, query: str, documents: Sequence[str]) -> list[float]: ...
 
     def transcribe(self, audio_path: str) -> list[dict]: ...
+
+    def describe_window(self, frames: list[tuple[float, str]]) -> str: ...
+
+    def rewrite_query(self, query: str) -> list[str]: ...
+
+    def verify(self, question: str, sheets: list[str]) -> str: ...
 
 
 class AIService:
@@ -281,6 +313,80 @@ class AIService:
         response.raise_for_status()
         self._count(counter)
         return response.json()
+
+    @staticmethod
+    def _image_part(path: str) -> dict:
+        encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+        return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
+
+    def _chat_content(self, payload: dict, counter: str) -> str:
+        try:
+            body = self._chat(payload, counter)
+        except httpx.HTTPError as exc:
+            raise AIServiceError(f"Groq chat failed: {exc}") from exc
+        try:
+            content = body["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AIServiceError("Groq chat returned an unexpected response") from exc
+        return content if isinstance(content, str) else ""
+
+    def describe_window(self, frames: list[tuple[float, str]]) -> str:
+        """Describe an event window from up to 3 `(time, image_path)` frames."""
+        chosen = frames[:3]
+        if not chosen:
+            raise AIServiceError("No frames to describe")
+        labels = ", ".join(f"Image {i + 1} at {format_clock(t)}" for i, (t, _) in enumerate(chosen))
+        parts: list[dict] = [{"type": "text", "text": f"{DESCRIBE_PROMPT}\n\n{labels}."}]
+        parts.extend(self._image_part(path) for _, path in chosen)
+        payload = {
+            "model": self.settings.groq_vision_model,
+            "messages": [{"role": "user", "content": parts}],
+            "temperature": 0,
+        }
+        text = self._chat_content(payload, "groq_vision").strip()
+        if not text:
+            raise AIServiceError("Groq vision returned an empty description")
+        return text
+
+    def rewrite_query(self, query: str) -> list[str]:
+        """2-3 visual paraphrases of the query; `[]` if the model fails (quota errors propagate)."""
+        payload = {
+            "model": self.settings.groq_text_model,
+            "messages": [{"role": "user", "content": REWRITE_PROMPT.format(query=query)}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.3,
+        }
+        try:
+            data = json.loads(self._chat_content(payload, "groq_text"))
+            items = data["queries"]
+            if not isinstance(items, list):
+                raise TypeError("queries is not a list")
+        except QuotaExceededError:
+            raise
+        except (AIServiceError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Query rewrite failed, using the original query only: {}", exc)
+            return []
+        original = query.strip()
+        result: list[str] = []
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            text = item.strip()
+            if text and text != original and text not in result:
+                result.append(text)
+        return result[:3]
+
+    def verify(self, question: str, sheets: list[str]) -> str:
+        """One vision call over all contact sheets; returns the raw reply for the caller to parse."""
+        parts: list[dict] = [{"type": "text", "text": VERIFY_PROMPT.format(question=question)}]
+        parts.extend(self._image_part(path) for path in sheets)
+        payload = {
+            "model": self.settings.groq_vision_model,
+            "messages": [{"role": "user", "content": parts}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+        }
+        return self._chat_content(payload, "groq_vision")
 
 
 _service: AIService | None = None
