@@ -87,26 +87,36 @@ class JobQueue:
             return None
         return data or {"video_id": video_id, "created_at": _now()}
 
+    def _write(self, video_id: str, data: dict[str, Any]) -> bool:
+        """Persist worker-side metadata. Inside an RQ job use SET XX so a concurrent DELETE
+        cannot be undone; returns False if the key vanished (video deleted)."""
+        if get_current_job() is None:
+            self._set(video_id, data)
+            return True
+        data["updated_at"] = _now()
+        return bool(self.redis.set(self._key(video_id), json.dumps(data), ex=METADATA_TTL_SECONDS, xx=True))
+
     def update_job_progress(self, video_id: str, progress: float, stage: str = "") -> None:
         data = self._existing_or_new(video_id)
         if data is None:
             raise JobCancelled(video_id)
         data.update({"status": "processing", "progress": round(progress, 3), "stage": stage})
-        self._set(video_id, data)
+        if not self._write(video_id, data):
+            raise JobCancelled(video_id)
 
     def mark_job_complete(self, video_id: str, stats: dict[str, Any] | None = None) -> None:
         data = self._existing_or_new(video_id)
         if data is None:
             return
         data.update({"status": "completed", "progress": 1.0, "stage": "completed", "stats": stats})
-        self._set(video_id, data)
+        self._write(video_id, data)
 
     def mark_job_failed(self, video_id: str, error: str) -> None:
         data = self._existing_or_new(video_id)
         if data is None:
             return
         data.update({"status": "failed", "stage": "failed", "error": error[:500]})
-        self._set(video_id, data)
+        self._write(video_id, data)
 
     def get_job_status(self, video_id: str) -> dict[str, Any] | None:
         data = self._get(video_id)

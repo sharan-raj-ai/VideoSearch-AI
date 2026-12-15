@@ -21,6 +21,7 @@ const STEPS = [
 export default function ProcessingStatus({ videoId, onComplete, onRestart }: ProcessingStatusProps) {
     const [status, setStatus] = useState<JobStatusResponse | null>(null);
     const [error, setError] = useState<string | null>(null);
+    const [notFound, setNotFound] = useState(false);
 
     useEffect(() => {
         let cancelled = false;
@@ -42,6 +43,7 @@ export default function ProcessingStatus({ videoId, onComplete, onRestart }: Pro
             } catch (err) {
                 if (cancelled) return;
                 if (err instanceof APIError && err.status === 404) {
+                    setNotFound(true);
                     setError('This video is no longer available. It may have been deleted.');
                     return;
                 }
@@ -143,7 +145,7 @@ export default function ProcessingStatus({ videoId, onComplete, onRestart }: Pro
                     className="mt-6 p-4 rounded-lg"
                     style={{ background: 'rgba(239, 68, 68, 0.1)' }}
                 >
-                    <p className="font-medium" style={{ color: 'var(--error)' }}>Processing failed</p>
+                    <p className="font-medium" style={{ color: 'var(--error)' }}>{notFound ? 'Video unavailable' : 'Processing failed'}</p>
                     <p className="text-sm mt-1" style={{ color: 'var(--text-muted)' }}>{error}</p>
                     <button onClick={onRestart} className="btn btn-secondary mt-4">
                         Upload another video

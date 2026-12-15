@@ -93,3 +93,25 @@ def test_writes_do_not_recreate_metadata_inside_rq_job(jq, monkeypatch):
 def test_writes_recreate_metadata_outside_rq_job(jq):
     jq.update_job_progress(VIDEO, 0.5, "x")
     assert jq.get_job_status(VIDEO)["status"] == "processing"
+
+
+@pytest.mark.parametrize("writer", ["progress", "complete", "failed"])
+def test_delete_between_read_and_write_does_not_resurrect_metadata(jq, monkeypatch, writer):
+    monkeypatch.setattr(job_queue, "get_current_job", lambda: MagicMock())
+    jq.enqueue_video_processing(VIDEO, "/tmp/x.mp4")
+    real_get = jq._get
+
+    def get_then_delete(video_id):
+        data = real_get(video_id)
+        jq.redis.delete(jq._key(video_id))  # DELETE lands between the worker's read and write
+        return data
+
+    monkeypatch.setattr(jq, "_get", get_then_delete)
+    if writer == "progress":
+        with pytest.raises(JobCancelled):
+            jq.update_job_progress(VIDEO, 0.5, "x")
+    elif writer == "complete":
+        jq.mark_job_complete(VIDEO, {})
+    else:
+        jq.mark_job_failed(VIDEO, "boom")
+    assert jq.redis.get(jq._key(VIDEO)) is None

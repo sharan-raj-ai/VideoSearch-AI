@@ -107,6 +107,17 @@ def index_video(
         processor.cleanup(work_dir)
 
 
+def _cleanup_deleted(video_id: str) -> dict:
+    """Remove index entries and thumbnails a job wrote after its video was deleted."""
+    from .vector_db import get_vector_db
+
+    logger.info("Video {} was deleted during indexing; cleaning up", video_id)
+    get_vector_db().delete_video(video_id)
+    for thumb in get_settings().thumbnails_dir.glob(f"{video_id}_*"):
+        thumb.unlink(missing_ok=True)
+    return {}
+
+
 def process_video(video_id: str, video_path: str) -> dict:
     """RQ entry point: wires real services and reports progress to Redis."""
     from .ai_service import get_ai_service
@@ -134,13 +145,11 @@ def process_video(video_id: str, video_path: str) -> dict:
         queue.mark_job_complete(video_id, stats)
         return stats
     except JobCancelled:
-        logger.info("Video {} was deleted during indexing; cleaning up", video_id)
-        settings = get_settings()
-        get_vector_db().delete_video(video_id)
-        for thumb in settings.thumbnails_dir.glob(f"{video_id}_*"):
-            thumb.unlink(missing_ok=True)
-        return {}
+        return _cleanup_deleted(video_id)
     except Exception as exc:
+        # Deleted mid-run, then failed for another reason before the next progress() call.
+        if get_current_job() is not None and queue.get_job_status(video_id) is None:
+            return _cleanup_deleted(video_id)
         logger.exception("Indexing failed for {}", video_id)
         queue.mark_job_failed(video_id, str(exc))
         raise

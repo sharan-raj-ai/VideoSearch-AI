@@ -81,7 +81,7 @@ npm install && npm run dev                 # terminal 3, http://localhost:3000
 | `GET` | `/status/{video_id}` | Indexing progress and stage, plus final stats (frames sampled and kept, segments). |
 | `POST` | `/search` | `{"video_id", "query", "top_k", "mode"}`. `mode` is `dense`, `hybrid` or `rerank` (default). |
 | `GET` | `/video/{video_id}` | Stream the video. |
-| `DELETE` | `/video/{video_id}` | Delete the video, its thumbnails and its index entries. |
+| `DELETE` | `/video/{video_id}` | Delete the video, its thumbnails and its index entries; also cancels any queued or running indexing job (response includes `job_cancelled`). |
 
 Scores are **relative**: the best hit is 1.0 and the rest decay by rank. They let you compare results within one search, not across searches.
 

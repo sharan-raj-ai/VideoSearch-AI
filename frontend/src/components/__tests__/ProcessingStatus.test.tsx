@@ -29,6 +29,7 @@ describe('ProcessingStatus', () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 
+    expect(screen.getByText('Processing failed')).toBeInTheDocument();
     expect(screen.getByText('ffmpeg exploded')).toBeInTheDocument();
     expect(getJobStatus).toHaveBeenCalledTimes(1);
     const button = screen.getByRole('button', { name: 'Upload another video' });
@@ -41,6 +42,8 @@ describe('ProcessingStatus', () => {
     render(<ProcessingStatus videoId="v" onComplete={vi.fn()} onRestart={vi.fn()} />);
 
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(screen.getByText('Video unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('Processing failed')).not.toBeInTheDocument();
     expect(screen.getByText(/This video is no longer available/)).toBeInTheDocument();
     const calls = getJobStatus.mock.calls.length;
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
