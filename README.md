@@ -1,8 +1,11 @@
 # VideoSearch AI
 
-Search inside your videos in plain language, for example *"where they discuss revenue"* or *"the drone shot over the forest"*, and jump straight to the moment.
+Ask for an event in your own CCTV or phone clip, for example *"when was the door opened"*, and jump to the confirmed moment, or get an honest "Not found in this video".
 
-VideoSearch AI indexes what a video **shows** (frames) and what it **says** (speech). It then searches both with hybrid retrieval: multimodal vectors, BM25 keyword matching, and a reranker. It runs entirely on **free-tier APIs**: bring your own Groq and Jina keys and you can try it at no cost.
+VideoSearch AI finds events (what **happens** on screen) and speech (what is **said**). It cuts a video into short event windows, describes each one with a vision model, searches them with hybrid retrieval and a reranker, then has the vision model double-check the best candidates before it says "found". It runs on **free-tier APIs**: bring your own Groq and Jina keys and you can try it at no cost.
+
+![Demo](docs/demo.gif)
+<!-- Owner: drop your screen recording at docs/demo.gif (replace this placeholder). -->
 
 [![CI](https://github.com/sharan-raj-ai/VideoSearch-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/sharan-raj-ai/VideoSearch-AI/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -12,44 +15,57 @@ VideoSearch AI indexes what a video **shows** (frames) and what it **says** (spe
 ```mermaid
 flowchart LR
     subgraph Indexing["Indexing (background worker)"]
-        V[Video] --> F[FFmpeg: sample frames at 1 fps]
-        F --> D[Drop near-duplicate frames<br/>perceptual hash]
-        D --> E1[Jina v5-omni<br/>image embeddings]
-        V --> A[FFmpeg: audio in 10-min chunks]
-        A --> W[Groq Whisper<br/>timestamped segments]
-        W --> E2[Jina v5-omni text embeddings<br/>+ BM25 sparse vectors]
-        E1 --> Q[(Qdrant)]
+        V[Video] --> F[FFmpeg: frames at 2 fps<br/>kept on disk]
+        F --> C[Static or moving camera?<br/>numpy, local]
+        C --> M[Event windows<br/>motion vs background, or shot cuts]
+        M --> D[Groq vision describes each window<br/>from 3 frames]
+        D --> E[Jina embeds the description<br/>and the peak frame]
+        V --> A[FFmpeg: audio chunks]
+        A --> W[Groq Whisper<br/>timestamped speech]
+        W --> E2[Jina text embeddings + BM25]
+        E --> Q[(Qdrant)]
         E2 --> Q
     end
     subgraph Search
-        U[Query] --> QE[Query embedding + BM25 terms]
-        QE --> H[Hybrid retrieval in Qdrant<br/>dense + sparse, fused with RRF]
-        H --> R[Jina reranker on text hits]
-        R --> T[Deduped, timestamped results]
+        U[Question] --> RW[Groq text model<br/>rewrites it as visual descriptions]
+        RW --> H[Hybrid retrieval in Qdrant<br/>text vector + image vector + BM25, fused with RRF]
+        H --> R[Jina reranker]
+        R --> VF[One Groq vision call double-checks<br/>the top 3 events on timestamped contact sheets]
+        VF --> T[confirmed / possible / unverified<br/>found / not found]
     end
     Q -.-> H
 ```
 
 **Design choices**
 
-- **One vector space for frames and speech.** `jina-embeddings-v5-omni-small` embeds images and text into the same space, so a single query vector finds both visual and spoken moments. Frames are embedded directly rather than captioned and then embedded, so nothing is lost to a caption the model didn't write.
-- **Hybrid retrieval.** Dense vectors handle meaning, and BM25 handles exact words such as names, product terms and numbers, which embeddings often miss. Qdrant fuses the two lists server-side with Reciprocal Rank Fusion.
-- **Reranking.** A cross-encoder (`jina-reranker-v3.5`) reorders the text-bearing candidates. Purely visual hits keep their positions, so a strong frame match isn't pushed down just because it has no text.
-- **Cost control.** Near-duplicate frames are removed before any API call. Static shots collapse to one frame every 10 s, and calls are batched. Audio goes to Whisper in compressed chunks, well under the 25 MB free-tier limit.
-- **Optional captions.** Set `ENABLE_FRAME_CAPTIONS=true` to caption kept frames with a Groq vision model. This makes visuals searchable by keyword too, at the cost of more API calls.
+- **Event windows, not one frame per second.** Frames are sampled at 2 fps and kept on disk. A local numpy step decides whether the camera is static or moving. For a static (CCTV) camera, each frame is compared with a running background after blurring, so IR sensor noise doesn't count as activity. Windows are at most 8 s. For moving (phone) video it splits at shot cuts into windows of at most 6 s. Quiet stretches still get a periodic "context" window, so "what does the room look like" has something to match. This step costs no API calls.
+- **Describe, then embed twice.** The vision model sees 3 frames per window (first, peak activity, last) and writes a sentence or two about what happens. Jina embeds that description and the peak frame, so a window is findable by meaning, by look and by exact words.
+- **Query rewriting.** A small Groq text model turns "when did the intruder break in" into a few visual paraphrases ("a person forcing open a door"). If it fails, the original question is used alone.
+- **Hybrid retrieval.** Each query runs text-vector, image-vector and BM25 search, and Qdrant fuses them with Reciprocal Rank Fusion. The lists from the paraphrases are fused the same way. Then a Jina cross-encoder reranks the candidates.
+- **Double-check before saying "found".** Retrieval alone always returns something. One Groq vision call looks at contact sheets (frames in a grid, each stamped with its timestamp) of the top 3 events and says whether each one really matches and at which second. Confirmed results come first and are marked **Confirmed**. If nothing is confirmed the answer is "Not found in this video", with the rejected candidates tucked under "possible". If the double-check is off or fails, results are `unverified` and `found` falls back to a reranker score threshold. Speech results are not visually checked.
+- **Cost control.** One Groq call per window at indexing and one vision call per question. Windows are capped per video, and answers are cached in Redis once indexing is complete, so asking the same question again costs no API calls. Groq calls go through a simple rate limiter.
+- **Everything is configurable.** Every model ID and threshold is an environment variable. Each AI step except embedding degrades gracefully: no description, original query only, or `unverified`.
 
 ## Quick start
 
 ### 1. Get two free API keys
 | Provider | Used for | Where |
 | --- | --- | --- |
-| Groq | Whisper transcription (and optional captions) | https://console.groq.com/keys |
+| Groq | Vision (describe and double-check), query rewriting, Whisper transcription | https://console.groq.com/keys |
 | Jina AI | Multimodal embeddings and reranking | https://jina.ai (a free key is shown on the page) |
 
 ```bash
 cp backend/.env.example backend/.env
 # then set GROQ_API_KEY and JINA_API_KEY in backend/.env
 ```
+
+Check your keys and the configured models before you start:
+
+```bash
+cd backend && uv run python -m src.doctor
+```
+
+(`uv run python -m src.doctor --list-models` prints every active Groq model id, in case a model gets renamed.)
 
 ### 2a. Run everything with Docker
 ```bash
@@ -73,50 +89,55 @@ npm install && npm run dev                 # terminal 3, http://localhost:3000
 
 `GET /health` reports whether Qdrant and Redis are reachable and which API keys are missing.
 
+**Privacy:** Footage is sent to Groq and Jina for analysis.
+
 ## API
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/upload` | Upload a video (mp4, mov, mkv, webm, avi). Indexing starts in the background. |
-| `GET` | `/status/{video_id}` | Indexing progress and stage, plus final stats (frames sampled and kept, segments). |
-| `POST` | `/search` | `{"video_id", "query", "top_k", "mode"}`. `mode` is `dense`, `hybrid` or `rerank` (default). |
+| `GET` | `/status/{video_id}` | Indexing progress and stage, plus final stats (camera type, events found, how far it indexed, API call counts). |
+| `POST` | `/search` | `{"video_id", "query", "top_k", "mode"}`. `mode` is `dense`, `hybrid`, `rerank` or `verify` (the default when verification is enabled). |
 | `GET` | `/video/{video_id}` | Stream the video. |
 | `DELETE` | `/video/{video_id}` | Delete the video, its thumbnails and its index entries; also cancels any queued or running indexing job (response includes `job_cancelled`). |
+
+The response has `found` (true or false), `indexed_until` (set only when indexing stopped early) and results with `start`, `end`, a jump `timestamp`, `verification` (`confirmed`, `possible` or `unverified`) and a one-line `explanation`.
 
 Scores are **relative**: the best hit is 1.0 and the rest decay by rank. They let you compare results within one search, not across searches.
 
 ## Evaluation
 
-Retrieval quality is measured, not assumed. Label a few queries against your indexed videos, then compare the three modes:
+Retrieval quality is measured, not assumed. Label queries against your indexed videos, including negatives (`"relevant": []`, for events that are not in the video), then compare the four modes:
 
 ```bash
 cd backend
 cp eval/queries.example.json eval/queries.json   # fill in video IDs, queries and [start, end] windows
-python -m eval.run_eval eval/queries.json
+uv run python -m eval.run_eval eval/queries.json
 ```
 
-The script prints Recall@1, Recall@5, MRR and median latency per mode as a Markdown table. A hit counts if its timestamp falls inside a labelled window, with ±2 s tolerance.
+The script prints the table below as Markdown. A hit counts if its timestamp falls inside a labelled window, with ±2 s tolerance. Found precision and false alarms are reported for `rerank` and `verify` only, because `dense` and `hybrid` always return their top results.
 
-| Mode | Recall@1 | Recall@5 | MRR | Median latency |
-| --- | --- | --- | --- | --- |
-| dense | – | – | – | – |
-| hybrid | – | – | – | – |
-| rerank | – | – | – | – |
+| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| dense | – | – | – | – | – | – | – |
+| hybrid | – | – | – | – | – | – | – |
+| rerank | – | – | – | – | – | – | – |
+| verify | – | – | – | – | – | – | – |
 
-*Run the script on your own labelled set to fill in this table.*
+*Not run yet: the owner fills this table from their own labelled set of CCTV and phone clips.* Jump error is the median distance in seconds between the jump point and the labelled event start.
 
 ## Testing
 
 ```bash
 cd backend
-uv run pytest -q   # 56 tests: retrieval logic, API, provider clients, full FFmpeg pipeline
+uv run pytest -q   # 190 tests: event windows, retrieval and fusion, verification, API, provider clients, full FFmpeg pipeline
 uv run ruff check . && uv run ruff format --check .
 
 cd ../frontend
-npm test           # component tests (Vitest + Testing Library)
+npm test           # 18 component tests (Vitest + Testing Library)
 ```
 
-The tests use an in-memory Qdrant, a deterministic fake AI provider and a mocked HTTP transport, so they need no API keys or network. CI runs them along with the frontend tests, lint and build on every push.
+The tests use an in-memory Qdrant, a deterministic fake AI provider, synthetic videos made with Pillow and FFmpeg and a mocked HTTP transport, so they need no API keys or network. CI runs them along with the frontend tests, lint and build on every push.
 
 ## Configuration
 
@@ -129,12 +150,19 @@ backend/
   src/
     main.py            FastAPI app
     worker.py          indexing pipeline (RQ job)
-    search.py          hybrid retrieval, reranking, dedup
+    activity.py        camera type and event-window detection (numpy)
+    search.py          query rewrite, hybrid retrieval, reranking, verification
+    fusion.py          Reciprocal Rank Fusion
+    verify.py          double-check with the vision model
+    contact_sheet.py   timestamped frame grids for the double-check
     vector_db.py       Qdrant schema and queries
     ai_service.py      Jina + Groq clients (retries, batching)
-    video_processor.py FFmpeg, frame dedup, audio chunking
+    ratelimit.py       Groq request rate limiter
+    cache.py           Redis answer cache
+    doctor.py          API key and model check
+    video_processor.py FFmpeg frame and audio extraction
     sparse.py          BM25 encoder (no model download)
-    evaluation.py      Recall@k and MRR
+    evaluation.py      Recall, MRR, jump error, found precision, false alarms
   eval/                evaluation script and example queries
   tests/
 frontend/              Next.js + TypeScript UI
@@ -143,8 +171,11 @@ docker-compose.yml     API, worker, frontend, Qdrant, Redis
 
 ## Limitations
 
-- **Single-node setup.** Uploads go to local disk, and there's no authentication. It's meant for personal or demo use, not multi-tenant hosting.
-- **Free-tier rate limits.** Long videos index slowly on free tiers. Embedding is batched and retried with backoff on HTTP 429.
+- **Single user, local, your own keys.** Uploads go to local disk, and there's no authentication, quota or shared rate limiting. It's meant for personal or demo use, not multi-tenant hosting.
+- **Free-tier limits.** Groq has daily limits, and when you hit one the job or search fails with a clear message ("Groq daily limit reached, try again tomorrow or use another key"). Jina's free tokens are a one-time grant per key, not a daily allowance; when they run out you see "Jina free token balance used up, create a new free key at https://jina.ai".
+- **Short clips first.** Indexing is capped at 80 event windows per video (`MAX_EVENTS_PER_VIDEO`). Past that it stops and the app reports how far it indexed. A "not found" answer then says "Not found in 0:00–12:30" instead of claiming the event isn't anywhere in the video.
+- **Small, distant subjects can be missed.** CCTV night and IR footage works, but a tiny subject far from the camera may not change enough pixels to open an event window.
+- **Re-upload after upgrading.** The collection is `video_moments_v3`; videos indexed by older versions must be uploaded again.
 - **English stopwords.** The keyword search tokenises any language, but the stopword list is English only.
 
 ## License
