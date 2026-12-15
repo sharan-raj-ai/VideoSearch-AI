@@ -26,3 +26,6 @@ out/
 # OS
 .DS_Store
 Thumbs.db
+
+# Superpowers SDD scratch
+.superpowers/
