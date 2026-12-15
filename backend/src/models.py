@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class JobStatus(StrEnum):
@@ -29,6 +29,14 @@ class SearchRequest(BaseModel):
     mode: SearchMode | None = Field(
         default=None, description="dense | hybrid | rerank (default: rerank if enabled, else hybrid)"
     )
+
+    @field_validator("query")
+    @classmethod
+    def _strip_query(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("query must not be blank")
+        return value
 
 
 class UploadResponse(BaseModel):

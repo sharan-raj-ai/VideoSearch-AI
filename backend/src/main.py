@@ -10,13 +10,15 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+import redis
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
 from .config import SUPPORTED_VIDEO_FORMATS, Settings, get_settings
+from .job_queue import JobQueueError
 from .models import (
     HealthResponse,
     JobStatus,
@@ -84,6 +86,15 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(JobQueueError)
+@app.exception_handler(redis.RedisError)
+def _queue_unavailable(_, exc: Exception):
+    logger.warning("Job queue unavailable: {}", exc)
+    return JSONResponse(status_code=503, content={"detail": "Job queue unavailable"})
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -179,9 +190,12 @@ def search(
     from .ai_service import AIServiceError
     from .search import search_video
 
+    video_id = _valid_video_id(request.video_id)
+    if db.count(video_id) == 0:
+        raise HTTPException(404, "Video not found or not indexed yet")
     mode = request.mode or ("rerank" if settings.enable_rerank else "hybrid")
     try:
-        hits = search_video(request.query, _valid_video_id(request.video_id), request.top_k, db, ai, mode=mode)
+        hits = search_video(request.query, video_id, request.top_k, db, ai, mode=mode)
     except AIServiceError as exc:
         raise HTTPException(502, f"AI provider error: {exc}") from exc
     results = [

@@ -1,8 +1,10 @@
 import pytest
+import redis
 from fastapi.testclient import TestClient
 
 from src import main
 from src.config import get_settings
+from src.job_queue import JobQueueError
 from src.vector_db import Moment
 
 VIDEO = "55555555-5555-5555-5555-555555555555"
@@ -100,3 +102,31 @@ def test_health_reports_missing_keys(client, settings):
     body = client.get("/health").json()
     assert body["status"] == "degraded"
     assert body["missing_api_keys"] == ["JINA_API_KEY"]
+
+
+def test_search_blank_query_is_422(client):
+    assert client.post("/search", json={"video_id": VIDEO, "query": "   "}).status_code == 422
+
+
+def test_search_unknown_video_is_404(client):
+    r = client.post("/search", json={"video_id": "11111111-1111-1111-1111-111111111111", "query": "launch"})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Video not found or not indexed yet"
+
+
+def test_upload_when_redis_down_is_503(client):
+    def boom():
+        raise JobQueueError("down")
+
+    main.app.dependency_overrides[main.job_queue_dep] = boom
+    r = client.post("/upload", files={"file": ("clip.mp4", b"\x00" * 10, "video/mp4")})
+    assert r.status_code == 503 and r.json()["detail"] == "Job queue unavailable"
+
+
+def test_status_when_redis_errors_midway_is_503(client):
+    def boom(video_id):
+        raise redis.ConnectionError()
+
+    client.queue.get_job_status = boom
+    r = client.get(f"/status/{VIDEO}")
+    assert r.status_code == 503 and r.json()["detail"] == "Job queue unavailable"
