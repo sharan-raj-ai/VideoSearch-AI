@@ -55,6 +55,9 @@ class FakeAI:
         self.verify_reply: str | Exception = '{"verdicts": []}'
         self.calls.update({"describe_window": 0, "rewrite_query": 0, "verify": 0})
 
+    def usage(self) -> dict[str, int]:
+        return dict(self.calls)
+
     def embed_texts(self, texts: Sequence[str], *, is_query: bool = False) -> list[list[float]]:
         self.calls["embed_texts"] += 1
         return [_vector(self.aliases.get(t, t)) for t in texts]

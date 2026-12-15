@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -54,7 +54,7 @@ class JobStatusResponse(BaseModel):
     progress: float = Field(default=0.0, ge=0.0, le=1.0)
     frames_processed: int = 0
     total_frames: int = 0
-    stats: dict[str, float] | None = None
+    stats: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
     error: str | None = None

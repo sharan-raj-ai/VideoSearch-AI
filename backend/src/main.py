@@ -5,6 +5,7 @@ Upload a video, index it in the background, then search it in natural language.
 """
 
 import mimetypes
+import shutil
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -180,7 +181,7 @@ def job_status(video_id: str, queue=Depends(job_queue_dep)):
         status=JobStatus(data.get("status", "pending")),
         stage=data.get("stage", ""),
         progress=data.get("progress", 0.0),
-        frames_processed=int(stats.get("frames_indexed", 0)),
+        frames_processed=int(stats.get("events_found", 0)),
         total_frames=int(stats.get("frames_sampled", 0)),
         stats=stats or None,
         created_at=datetime.fromisoformat(data.get("created_at", now)),
@@ -243,6 +244,7 @@ def delete_video(
         deleted_file = True
     for thumb in settings.thumbnails_dir.glob(f"{video_id}_*"):
         thumb.unlink(missing_ok=True)
+    shutil.rmtree(settings.frames_dir(video_id), ignore_errors=True)
     return {
         "video_id": video_id,
         "points_deleted": removed,

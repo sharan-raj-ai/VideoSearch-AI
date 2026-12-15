@@ -76,17 +76,129 @@ def test_index_video_end_to_end(sample_video, settings, db, ai):
     )
 
     assert stats["frames_sampled"] >= 12
-    assert stats["frames_indexed"] == stats["frames_sampled"]  # every sampled frame is kept
     assert settings.frames_dir(video_id).is_dir()  # frames stay on disk for later tasks
-    assert stats["segments_indexed"] == 2
-    assert db.count(video_id) == stats["frames_indexed"] + 2
+    assert stats["speech_segments"] == 2
+    assert db.count(video_id) == stats["events_found"] + 2
     assert stages[-1] == (1.0, "completed")
     assert list(settings.thumbnails_dir.glob(f"{video_id}_*.jpg"))
     assert not (settings.temp_dir / video_id).exists()  # temp files cleaned up
 
     hits = search_video("pattern", video_id, 3, db, ai, mode="hybrid")
-    assert hits[0].type == "audio"
-    assert hits[0].timestamp == 3.5
+    audio = [h for h in hits if h.type == "audio"]
+    assert audio and audio[0].timestamp == 3.5
+
+
+EVENT_VIDEO = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+
+def _event_clip(tmp_path):
+    from tests import synthetic
+
+    return synthetic.make_video(tmp_path, 40, events=[(8.0, synthetic.ellipse((400, 300, 445, 330)))], noise=2)
+
+
+def _events(db):
+    """Event points of the test video as simple namespaces (payload fields + vector names)."""
+    from types import SimpleNamespace
+
+    points, _ = db.client.scroll(
+        db.collection, scroll_filter=db._video_filter(EVENT_VIDEO), limit=1000, with_payload=True, with_vectors=True
+    )
+    return [
+        SimpleNamespace(**p.payload, has_text_vector="dense" in p.vector, has_image_vector="image" in p.vector)
+        for p in points
+        if p.payload["kind"] == "event"
+    ]
+
+
+def _index(clip, settings, db, ai, progress=lambda f, s: None):
+    return index_video(
+        EVENT_VIDEO, clip, ai=ai, db=db, processor=VideoProcessor(settings), settings=settings, progress=progress
+    )
+
+
+def test_index_static_clip_finds_event(tmp_path, settings, db, ai):
+    stages = []
+    stats = _index(_event_clip(tmp_path), settings, db, ai, lambda f, s: stages.append((f, s)))
+    assert stats["camera"] == "static"
+    assert stats["events_found"] >= 1
+    assert [s for _, s in stages][:3] == ["probing", "sampling frames", "detecting activity"]
+    assert stages[-1] == (1.0, "completed")
+    hit = [m for m in _events(db) if m.start <= 8 <= m.end]
+    assert hit
+    assert hit[0].text == f"a test event at {hit[0].peak:.1f}s"
+    assert hit[0].thumbnail and hit[0].has_image_vector and hit[0].has_text_vector and hit[0].camera == "static"
+
+
+def test_describe_failure_keeps_window(tmp_path, settings, db, ai):
+    from src.ai_service import AIServiceError
+
+    def boom(frames):
+        raise AIServiceError("vision down")
+
+    ai.describe_window = boom
+    stats = _index(_event_clip(tmp_path), settings, db, ai)
+    assert stats["events_found"] >= 1
+    events = _events(db)
+    assert len(events) == stats["events_found"]
+    assert all(m.text is None and not m.has_text_vector and m.has_image_vector for m in events)
+
+
+def test_quota_error_fails_job_with_message(monkeypatch, tmp_path, settings, db, ai):
+    import fakeredis
+
+    from src import ai_service, vector_db, worker
+    from src.ai_service import QuotaExceededError
+
+    def boom(frames):
+        raise QuotaExceededError("Groq quota exhausted")
+
+    ai.describe_window = boom
+    with pytest.raises(QuotaExceededError):
+        _index(_event_clip(tmp_path), settings, db, ai)
+
+    jq = _patch_worker(monkeypatch, None, fakeredis.FakeRedis())
+    jq.enqueue_video_processing(EVENT_VIDEO, "/x.mp4")
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(ai_service, "AIService", lambda **_: ai)
+    monkeypatch.setattr(vector_db, "get_vector_db", lambda: db)
+    with pytest.raises(QuotaExceededError):
+        worker.process_video(EVENT_VIDEO, str(tmp_path / "clip.mp4"))
+    status = jq.get_job_status(EVENT_VIDEO)
+    assert status["status"] == "failed" and "Groq quota exhausted" in status["error"]
+
+
+def test_frames_kept_after_indexing(tmp_path, settings, db, ai):
+    _index(_event_clip(tmp_path), settings, db, ai)
+    assert list(settings.frames_dir(EVENT_VIDEO).glob("frame_*.jpg"))
+    assert not (settings.temp_dir / EVENT_VIDEO).exists()
+
+
+def test_delete_removes_frames_dir(tmp_path, settings, db, ai):
+    from fastapi.testclient import TestClient
+
+    from src import main
+
+    frames = settings.frames_dir(EVENT_VIDEO)
+    frames.mkdir(parents=True)
+    (frames / "frame_000001.jpg").write_bytes(b"x")
+    queue = MagicMock()
+    queue.cancel.return_value = False
+    main.app.dependency_overrides[main.get_settings] = lambda: settings
+    main.app.dependency_overrides[main.vector_db_dep] = lambda: db
+    main.app.dependency_overrides[main.job_queue_dep] = lambda: queue
+    try:
+        assert TestClient(main.app).delete(f"/video/{EVENT_VIDEO}").status_code == 200
+    finally:
+        main.app.dependency_overrides.clear()
+    assert not frames.exists()
+
+
+def test_stats_contains_api_calls(tmp_path, settings, db, ai):
+    stats = _index(_event_clip(tmp_path), settings, db, ai)
+    assert set(stats) >= {"camera", "events_found", "speech_segments", "indexed_until", "duration", "frames_sampled"}
+    assert stats["api_calls"]["describe_window"] == stats["events_found"]
+    assert stats["api_calls"]["embed_images"] >= 1
 
 
 def test_extract_frames_2fps_keeps_aspect(tmp_path, settings):
@@ -157,7 +269,7 @@ def test_process_video_skips_when_metadata_missing(monkeypatch):
     _patch_worker(monkeypatch, MagicMock(), fakeredis.FakeRedis())
     boom = MagicMock(side_effect=AssertionError("must not index"))
     monkeypatch.setattr(worker, "index_video", boom)
-    monkeypatch.setattr(ai_service, "get_ai_service", boom)
+    monkeypatch.setattr(ai_service, "AIService", boom)
     monkeypatch.setattr(vector_db, "get_vector_db", boom)
     assert worker.process_video("77777777-7777-7777-7777-777777777777", "/nope.mp4") == {}
     boom.assert_not_called()
@@ -169,7 +281,7 @@ def test_process_video_indexes_when_not_in_rq_job(monkeypatch):
     from src import ai_service, vector_db, worker
 
     _patch_worker(monkeypatch, None, fakeredis.FakeRedis())
-    monkeypatch.setattr(ai_service, "get_ai_service", lambda: None)
+    monkeypatch.setattr(ai_service, "AIService", lambda **_: None)
     monkeypatch.setattr(vector_db, "get_vector_db", lambda: None)
     monkeypatch.setattr(worker, "index_video", MagicMock(side_effect=RuntimeError("sentinel")))
     with pytest.raises(RuntimeError, match="sentinel"):
@@ -216,7 +328,7 @@ def test_process_video_cleans_up_when_deleted_mid_run(monkeypatch, settings, db,
 
     monkeypatch.setattr(worker, "index_video", fake_index)
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
-    monkeypatch.setattr(ai_service, "get_ai_service", lambda: None)
+    monkeypatch.setattr(ai_service, "AIService", lambda **_: None)
     monkeypatch.setattr(vector_db, "get_vector_db", lambda: db)
     assert worker.process_video(vid, "/nope.mp4") == {}
     assert db.count(vid) == 0
@@ -260,7 +372,7 @@ def test_process_video_cleans_up_when_deleted_then_unrelated_failure(monkeypatch
 
     monkeypatch.setattr(worker, "index_video", fake_index)
     monkeypatch.setattr(worker, "get_settings", lambda: settings)
-    monkeypatch.setattr(ai_service, "get_ai_service", lambda: None)
+    monkeypatch.setattr(ai_service, "AIService", lambda **_: None)
     monkeypatch.setattr(vector_db, "get_vector_db", lambda: db)
     assert worker.process_video(vid, "/nope.mp4") == {}
     assert db.count(vid) == 0

@@ -2,29 +2,54 @@
 Background indexing job (run by an RQ worker).
 
 Pipeline per video:
-1. Probe the file.
-2. Sample frames (kept on disk), make thumbnails.
-3. Embed every sampled frame in batches.
+1. Probe the file and sample frames (kept on disk).
+2. Find activity windows (static or moving camera).
+3. Describe each window with the vision model, embed descriptions and peak frames.
 4. Transcribe audio in chunks, embed the segments.
 5. Store everything in Qdrant.
+
+Cancellation: the progress callback raises JobCancelled when the video was deleted,
+so every db.upsert() below is followed by a progress() call.
 """
 
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
 from loguru import logger
 from rq import get_current_job
 
-from .ai_service import AIProvider
+from .activity import Window, find_windows
+from .ai_service import AIProvider, AIServiceError, QuotaExceededError
 from .config import Settings, get_settings
 from .vector_db import Moment, VectorDB
-from .video_processor import VideoProcessor
+from .video_processor import VideoProcessor, frames_between
 
 ProgressFn = Callable[[float, str], None]
 
 
 def _noop(_: float, __: str) -> None:
     return None
+
+
+def _nearest(frames: list[tuple[float, str]], t: float) -> tuple[float, str]:
+    return min(frames, key=lambda f: abs(f[0] - t))
+
+
+def _window_frames(window: Window, window_frames: list[tuple[float, str]], all_frames: list[tuple[float, str]]):
+    """Frames nearest to start, peak and end, de-duplicated by path (a context window gives 1)."""
+    pool = window_frames or [_nearest(all_frames, window.peak)]
+    picked: list[tuple[float, str]] = []
+    for t in (window.start, window.peak, window.end):
+        frame = _nearest(pool, t)
+        if frame[1] not in {p for _, p in picked}:
+            picked.append(frame)
+    return picked, _nearest(pool, window.peak)
+
+
+def _usage(ai: AIProvider) -> dict[str, int]:
+    usage = getattr(ai, "usage", None)
+    return dict(usage()) if callable(usage) else {}
 
 
 def index_video(
@@ -37,49 +62,79 @@ def index_video(
     settings: Settings | None = None,
     progress: ProgressFn = _noop,
 ) -> dict:
-    """Index one video. Returns counts. Raises on fatal errors."""
+    """Index one video. Returns stats. Raises on fatal errors."""
     settings = settings or get_settings()
     work_dir = settings.temp_dir / video_id
+    usage_before = _usage(ai)
     try:
         progress(0.05, "probing")
         meta = processor.probe(video_path)
 
         progress(0.10, "sampling frames")
-        frames = processor.extract_frames(video_path, settings.frames_dir(video_id))
+        frames_dir = settings.frames_dir(video_id)
+        frames = processor.extract_frames(video_path, frames_dir)
 
-        visual: list[Moment] = []
+        progress(0.15, "detecting activity")
+        camera, windows, indexed_until = find_windows(frames, meta["duration"], settings)
+
+        total = len(windows)
         batch = settings.embedding_batch_size
-        for start in range(0, len(frames), batch):
-            chunk = frames[start : start + batch]
-            vectors = ai.embed_images([path for _, path in chunk])
-            for (timestamp, path), vector in zip(chunk, vectors):
-                thumb = processor.make_thumbnail(path, settings.thumbnails_dir / f"{video_id}_{timestamp:.2f}.jpg")
-                visual.append(
+        for first in range(0, total, batch):
+            chunk = windows[first : first + batch]
+            descriptions: list[str | None] = []
+            peaks: list[tuple[float, str]] = []
+            for offset, window in enumerate(chunk):
+                picked, peak_frame = _window_frames(
+                    window, frames_between(frames_dir, window.start, window.end, settings.analysis_fps), frames
+                )
+                peaks.append(peak_frame)
+                try:
+                    descriptions.append(ai.describe_window(picked) or None)
+                except QuotaExceededError:
+                    raise
+                except AIServiceError as exc:
+                    logger.warning("Could not describe window {:.1f}-{:.1f}s: {}", window.start, window.end, exc)
+                    descriptions.append(None)
+                done = first + offset + 1
+                progress(0.15 + 0.60 * done / total, f"describing events {done}/{total}")
+
+            described = [i for i, d in enumerate(descriptions) if d]
+            text_vectors = ai.embed_texts([descriptions[i] for i in described]) if described else []
+            by_index = dict(zip(described, text_vectors))
+            image_vectors = ai.embed_images([path for _, path in peaks])
+            moments = []
+            for i, window in enumerate(chunk):
+                thumb = processor.make_thumbnail(
+                    peaks[i][1], settings.thumbnails_dir / f"{video_id}_{window.peak:.2f}.jpg"
+                )
+                moments.append(
                     Moment(
                         video_id=video_id,
                         kind="event",
-                        start=timestamp,
-                        end=timestamp,
-                        peak=timestamp,
-                        text=None,
-                        text_vector=None,
-                        image_vector=vector,
+                        start=window.start,
+                        end=window.end,
+                        peak=window.peak,
+                        text=descriptions[i],
+                        text_vector=by_index.get(i),
+                        image_vector=image_vectors[i],
                         thumbnail=thumb,
-                        camera=None,
+                        camera=camera,
                     )
                 )
-            db.upsert(visual[-len(chunk) :])
-            progress(0.10 + 0.55 * min(1.0, (start + len(chunk)) / max(1, len(frames))), "indexing frames")
+            db.upsert(moments)
+            progress(
+                0.15 + 0.60 * min(total, first + len(chunk)) / total, f"describing events {first + len(chunk)}/{total}"
+            )
 
-        audio: list[Moment] = []
+        speech: list[Moment] = []
         if meta["has_audio"]:
-            progress(0.70, "transcribing audio")
+            progress(0.80, "transcribing audio")
             for offset, chunk_path in processor.extract_audio_chunks(video_path, work_dir / "audio"):
                 segments = ai.transcribe(chunk_path)
                 if not segments:
                     continue
                 vectors = ai.embed_texts([s["text"] for s in segments])
-                audio.extend(
+                speech.extend(
                     Moment(
                         video_id=video_id,
                         kind="speech",
@@ -90,18 +145,22 @@ def index_video(
                         text_vector=v,
                         image_vector=None,
                         thumbnail=None,
-                        camera=None,
+                        camera=camera,
                     )
                     for s, v in zip(segments, vectors)
                 )
-            db.upsert(audio)
+            db.upsert(speech)
 
-        progress(1.0, "completed")
+        progress(1.0, "completed")  # also the cancellation check for the speech upsert
+        after = _usage(ai)
         stats = {
-            "frames_sampled": len(frames),
-            "frames_indexed": len(visual),
-            "segments_indexed": len(audio),
+            "camera": camera,
+            "events_found": total,
+            "speech_segments": len(speech),
+            "indexed_until": indexed_until,
             "duration": meta["duration"],
+            "frames_sampled": len(frames),
+            "api_calls": {k: after[k] - usage_before.get(k, 0) for k in after},
         }
         logger.info("Indexed video {}: {}", video_id, stats)
         return stats
@@ -110,19 +169,20 @@ def index_video(
 
 
 def _cleanup_deleted(video_id: str) -> dict:
-    """Remove index entries and thumbnails a job wrote after its video was deleted."""
+    """Remove index entries, thumbnails and frames a job wrote after its video was deleted."""
     from .vector_db import get_vector_db
 
     logger.info("Video {} was deleted during indexing; cleaning up", video_id)
     get_vector_db().delete_video(video_id)
     for thumb in get_settings().thumbnails_dir.glob(f"{video_id}_*"):
         thumb.unlink(missing_ok=True)
+    shutil.rmtree(get_settings().frames_dir(video_id), ignore_errors=True)
     return {}
 
 
 def process_video(video_id: str, video_path: str) -> dict:
     """RQ entry point: wires real services and reports progress to Redis."""
-    from .ai_service import get_ai_service
+    from .ai_service import AIService
     from .job_queue import JobCancelled, get_job_queue
     from .vector_db import get_vector_db
 
@@ -139,7 +199,7 @@ def process_video(video_id: str, video_path: str) -> dict:
         stats = index_video(
             video_id,
             video_path,
-            ai=get_ai_service(),
+            ai=AIService(groq_rpm=get_settings().groq_index_rpm),
             db=get_vector_db(),
             processor=VideoProcessor(),
             progress=report,
