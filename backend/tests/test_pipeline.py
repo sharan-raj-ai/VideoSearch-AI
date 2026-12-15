@@ -194,7 +194,22 @@ def test_process_video_cleans_up_when_deleted_mid_run(monkeypatch, settings, db,
 
     def fake_index(video_id, path, *, progress, **_):
         progress(0.1, "sampling")
-        db.upsert([Moment(video_id=vid, type="audio", timestamp=1.0, text="hi", embedding=vec("hi"))])
+        db.upsert(
+            [
+                Moment(
+                    video_id=vid,
+                    kind="speech",
+                    start=1.0,
+                    end=2.0,
+                    peak=1.0,
+                    text="hi",
+                    text_vector=vec("hi"),
+                    image_vector=None,
+                    thumbnail=None,
+                    camera=None,
+                )
+            ]
+        )
         jq.cancel(vid)  # user deletes mid-run
         progress(0.5, "indexing frames")
         raise AssertionError("should have been cancelled")
@@ -225,7 +240,22 @@ def test_process_video_cleans_up_when_deleted_then_unrelated_failure(monkeypatch
     def fake_index(video_id, path, *, progress, **_):
         jq.cancel(vid)  # user deletes mid-run
         thumb.write_bytes(b"x")  # written after DELETE
-        db.upsert([Moment(video_id=vid, type="audio", timestamp=1.0, text="hi", embedding=vec("hi"))])
+        db.upsert(
+            [
+                Moment(
+                    video_id=vid,
+                    kind="speech",
+                    start=1.0,
+                    end=2.0,
+                    peak=1.0,
+                    text="hi",
+                    text_vector=vec("hi"),
+                    image_vector=None,
+                    thumbnail=None,
+                    camera=None,
+                )
+            ]
+        )
         raise RuntimeError("unrelated failure before next progress()")
 
     monkeypatch.setattr(worker, "index_video", fake_index)

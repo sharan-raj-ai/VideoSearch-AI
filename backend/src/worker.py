@@ -57,10 +57,15 @@ def index_video(
                 visual.append(
                     Moment(
                         video_id=video_id,
-                        type="visual",
-                        timestamp=timestamp,
-                        embedding=vector,
+                        kind="event",
+                        start=timestamp,
+                        end=timestamp,
+                        peak=timestamp,
+                        text=None,
+                        text_vector=None,
+                        image_vector=vector,
                         thumbnail=thumb,
+                        camera=None,
                     )
                 )
             db.upsert(visual[-len(chunk) :])
@@ -77,11 +82,15 @@ def index_video(
                 audio.extend(
                     Moment(
                         video_id=video_id,
-                        type="audio",
-                        timestamp=round(offset + s["start"], 2),
+                        kind="speech",
+                        start=round(offset + s["start"], 2),
                         end=round(offset + s["end"], 2),
+                        peak=round(offset + s["start"], 2),
                         text=s["text"],
-                        embedding=v,
+                        text_vector=v,
+                        image_vector=None,
+                        thumbnail=None,
+                        camera=None,
                     )
                     for s, v in zip(segments, vectors)
                 )

@@ -73,9 +73,13 @@ def search_video(
     indices, values = encode_query(query)
     sparse_q = models.SparseVector(indices=indices, values=values)
 
-    candidates = vector_db.candidates(video_id, dense_q, sparse_q, limit=CANDIDATE_POOL, hybrid=(mode != "dense"))
+    candidates = vector_db.candidates(video_id, dense_q, sparse_q, CANDIDATE_POOL, use_sparse=(mode != "dense"))
     if not candidates:
         return []
+    # Interim mapping onto the legacy Hit shape (replaced by the search rewrite).
+    for c in candidates:
+        c["type"] = "visual" if c["kind"] == "event" else "audio"
+        c["timestamp"] = c["peak"] if c.get("peak") is not None else c["start"]
 
     by_id = {c["id"]: c for c in candidates}
     order = [c["id"] for c in candidates]  # first-stage (retrieval) order

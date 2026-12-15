@@ -43,11 +43,15 @@ def client(settings, db, ai, vec):
         [
             Moment(
                 video_id=VIDEO,
-                type="audio",
-                timestamp=8.0,
+                kind="speech",
+                start=8.0,
                 end=11.0,
+                peak=8.0,
                 text="the launch date is in March",
-                embedding=vec("the launch date is in March"),
+                text_vector=vec("the launch date is in March"),
+                image_vector=None,
+                thumbnail=None,
+                camera=None,
             )
         ]
     )

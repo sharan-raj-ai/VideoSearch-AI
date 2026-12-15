@@ -8,17 +8,32 @@ OTHER = "22222222-2222-2222-2222-222222222222"
 
 
 def audio(video_id, t, text, vec):
-    return Moment(video_id=video_id, type="audio", timestamp=t, end=t + 3, text=text, embedding=vec(text))
+    return Moment(
+        video_id=video_id,
+        kind="speech",
+        start=t,
+        end=t + 3,
+        peak=t,
+        text=text,
+        text_vector=vec(text),
+        image_vector=None,
+        thumbnail=None,
+        camera=None,
+    )
 
 
 def visual(video_id, t, label, vec, caption=None):
     return Moment(
         video_id=video_id,
-        type="visual",
-        timestamp=t,
+        kind="event",
+        start=t,
+        end=t,
+        peak=t,
         text=caption,
-        embedding=vec(label),
+        text_vector=None,
+        image_vector=vec(label),
         thumbnail=f"{video_id}_{t:.2f}.jpg",
+        camera=None,
     )
 
 
@@ -40,8 +55,10 @@ def indexed(db, vec):
 def test_dense_finds_semantically_matching_frame(indexed, ai):
     ai.aliases["aerial view of trees"] = "drone shot of a forest"
     hits = search_video("aerial view of trees", VIDEO, 3, indexed, ai, mode="dense")
-    assert hits[0].type == "visual"
-    assert hits[0].timestamp == 5
+    # Dense mode now fuses the text and image lists, so the frame (rank 1 of the image
+    # list only) can tie with a speech segment (rank 1 of the text list).
+    frame = [h for h in hits[:2] if h.type == "visual"]
+    assert frame and frame[0].timestamp == 5
     assert hits[0].score == 1.0
 
 
@@ -118,6 +135,60 @@ def test_sparse_prefetch_ignores_zero_score_points(db, vec):
     db.client.query_points = spy
     from qdrant_client.http import models
 
-    db.candidates(VIDEO, vec("q"), models.SparseVector(indices=[1], values=[1.0]), limit=5)
+    db.candidates(VIDEO, vec("q"), models.SparseVector(indices=[1], values=[1.0]), limit=5, use_sparse=True)
     sparse = [p for p in captured["prefetch"] if p.using == "bm25"][0]
     assert sparse.score_threshold and sparse.score_threshold > 0
+
+
+def event(video_id, t, text=None, image=None, text_vec=None):
+    return Moment(
+        video_id=video_id,
+        kind="event",
+        start=t,
+        end=t + 2,
+        peak=t + 1,
+        text=text,
+        text_vector=text_vec,
+        image_vector=image,
+        thumbnail=None,
+        camera="cam1",
+    )
+
+
+def _sparse(text):
+    from qdrant_client.http import models
+
+    from src.sparse import encode_query
+
+    i, v = encode_query(text)
+    return models.SparseVector(indices=i, values=v)
+
+
+def test_event_found_by_image_vector_only(db, vec):
+    db.upsert([event(VIDEO, 20, image=vec("red car")), event(VIDEO, 50, image=vec("blue boat"))])
+    got = db.candidates(VIDEO, vec("red car"), None, limit=5, use_sparse=False)
+    assert got[0]["peak"] == 21
+    assert got[0]["kind"] == "event" and got[0]["camera"] == "cam1"
+
+
+def test_event_found_by_bm25_on_description(db, vec):
+    db.upsert(
+        [
+            event(VIDEO, 20, text="a forklift crosses the loading dock", text_vec=vec("same"), image=vec("same")),
+            event(VIDEO, 50, text="someone walks a dog", text_vec=vec("same"), image=vec("same")),
+        ]
+    )
+    got = db.candidates(VIDEO, vec("same"), _sparse("forklift"), limit=2, use_sparse=True)
+    assert got[0]["start"] == 20
+
+
+def test_other_video_never_returned(db, vec):
+    db.upsert([event(OTHER, 20, text="forklift", text_vec=vec("x"), image=vec("red car"))])
+    assert db.candidates(VIDEO, vec("red car"), _sparse("forklift"), limit=5, use_sparse=True) == []
+
+
+def test_delete_video_removes_all_kinds(db, vec):
+    db.upsert([event(VIDEO, 20, image=vec("a")), audio(VIDEO, 10, "hello there", vec), audio(OTHER, 1, "hi", vec)])
+    assert db.delete_video(VIDEO) == 2
+    assert db.count(VIDEO) == 0
+    assert db.count(OTHER) == 1
