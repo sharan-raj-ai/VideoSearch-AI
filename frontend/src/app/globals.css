@@ -345,7 +345,7 @@ p {
   display: inline-flex;
   align-items: center;
   padding: 4px 10px;
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: var(--font-mono), ui-monospace, monospace;
   font-size: 0.75rem;
   font-weight: 500;
   color: var(--primary-light);

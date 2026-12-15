@@ -1,5 +1,6 @@
 'use client';
 
+import Image from 'next/image';
 import { api } from '@/lib/api';
 import type { SearchResult } from '@/types/api';
 
@@ -62,7 +63,10 @@ export default function SearchResults({ results, query, onTimestampClick }: Sear
                         <div className="shrink-0">
                             {result.thumbnail_url ? (
                                 <div className="w-24 h-14 rounded-lg overflow-hidden bg-black">
-                                    <img
+                                    <Image
+                                        unoptimized
+                                        width={96}
+                                        height={56}
                                         src={api.getThumbnailUrl(result.thumbnail_url)}
                                         alt=""
                                         className="w-full h-full object-cover"
