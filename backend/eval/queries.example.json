@@ -1,0 +1,12 @@
+[
+  {
+    "video_id": "replace-with-your-video-id",
+    "query": "where they talk about revenue",
+    "relevant": [[42.0, 55.0]]
+  },
+  {
+    "video_id": "replace-with-your-video-id",
+    "query": "drone shot over a forest",
+    "relevant": [[12.0, 18.0], [131.0, 140.0]]
+  }
+]
