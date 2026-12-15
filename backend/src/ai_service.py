@@ -19,7 +19,7 @@ from loguru import logger
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, stop_after_delay, wait_exponential
 
 from .config import Settings, get_settings
-from .contact_sheet import format_clock
+from .contact_sheet import format_label
 from .ratelimit import LimiterBusy, RateLimiter
 
 JINA_EMBED_URL = "https://api.jina.ai/v1/embeddings"
@@ -107,12 +107,14 @@ REWRITE_PROMPT = (
 
 VERIFY_PROMPT = (
     "You check whether video footage shows an event. Each image is a contact sheet for one candidate "
-    "time window. Candidates are numbered 1..n in image order. Each frame is labelled with its number "
-    "and time (m:ss.s). Question: {question}\n\n"
-    "For each candidate decide whether the event happens in its frames. Answer only with JSON: "
-    '{{"verdicts": [{{"candidate": 1, "match": true, "timestamp": 12.5, "explanation": "..."}}]}}. '
-    "`timestamp` is the label time, in seconds, of the frame where the event happens. "
-    "Set match to false when you are unsure."
+    "time window. Candidates are numbered 1..n in image order. Each frame is labelled with its time in "
+    "seconds since the start of the video (for example 65.5s). Question: {question}\n\n"
+    "For each candidate decide whether the event happens in its frames. Set match to true only when the "
+    "event itself is clearly visible in the frames; a similar scene without the event is false, and do "
+    "not assume what happens between frames. Set match to false when you are unsure. Answer only with JSON: "
+    '{{"verdicts": [{{"candidate": 1, "match": true, "timestamp": 65.5, "explanation": "..."}}]}}. '
+    "`timestamp` must be the label value, in seconds, of the frame where the event happens. "
+    "`timestamp` must be null when match is false."
 )
 
 USAGE_KEYS = ("groq_vision", "groq_text", "groq_whisper", "jina_embed_inputs", "jina_rerank", "jina_tokens")
@@ -335,7 +337,7 @@ class AIService:
         chosen = frames[:3]
         if not chosen:
             raise AIServiceError("No frames to describe")
-        labels = ", ".join(f"Image {i + 1} at {format_clock(t)}" for i, (t, _) in enumerate(chosen))
+        labels = ", ".join(f"Image {i + 1} at {format_label(t)}" for i, (t, _) in enumerate(chosen))
         parts: list[dict] = [{"type": "text", "text": f"{DESCRIBE_PROMPT}\n\n{labels}."}]
         parts.extend(self._image_part(path) for _, path in chosen)
         payload = {

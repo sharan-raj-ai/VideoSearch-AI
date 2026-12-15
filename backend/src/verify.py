@@ -15,9 +15,19 @@ class Verdict:
     explanation: str
 
 
+_CLOCK = re.compile(r"^(\d+):(\d{1,2}(?:\.\d+)?)$")
+
+
 def _number(value) -> float | None:
+    """A finite number of seconds from a number, `"65.5"`, `"65.5s"`, `"1:05.5"`; else None."""
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        clock = _CLOCK.match(text)
+        if clock:
+            return int(clock.group(1)) * 60 + float(clock.group(2))
+        value = text[:-1].strip() if text.endswith("s") else text
     try:
         number = float(value)
     except (TypeError, ValueError):

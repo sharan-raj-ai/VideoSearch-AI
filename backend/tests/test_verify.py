@@ -59,3 +59,12 @@ def test_out_of_range_candidates_ignored():
 def test_bad_timestamp_becomes_none():
     raw = json.dumps([{"candidate": 1, "match": True, "timestamp": "soon", "explanation": ""}])
     assert parse_verdicts(raw, 1)[0].timestamp is None
+
+
+def test_timestamp_formats():
+    for stamp in (65.5, "65.5", "65.5s", "1:05.5", " 1:05.5 "):
+        raw = json.dumps([{"candidate": 1, "match": True, "timestamp": stamp, "explanation": ""}])
+        assert parse_verdicts(raw, 1)[0].timestamp == 65.5, stamp
+    for stamp in (True, "nan", "inf", "1:xx"):
+        raw = json.dumps([{"candidate": 1, "match": True, "timestamp": stamp, "explanation": ""}])
+        assert parse_verdicts(raw, 1)[0].timestamp is None, stamp

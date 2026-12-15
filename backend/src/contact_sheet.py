@@ -12,11 +12,9 @@ MAX_BYTES = 3 * 1024 * 1024  # re-save at lower quality above this
 MIN_QUALITY = 40
 
 
-def format_clock(seconds: float) -> str:
-    """`m:ss.s`."""
-    tenths = round(max(seconds, 0.0) * 10)
-    minutes, rest = divmod(tenths, 600)
-    return f"{minutes}:{rest / 10:04.1f}"
+def format_label(seconds: float) -> str:
+    """Frame stamp: seconds since the start of the video, one decimal, e.g. `65.5s`."""
+    return f"{max(seconds, 0.0):.1f}s"
 
 
 def _font() -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
@@ -49,12 +47,12 @@ def make_contact_sheet(frames: list[tuple[float, str]], dest: Path, max_frames: 
     chosen = _pick_evenly(frames, max(1, max_frames))
     font = _font()
     cells: list[Image.Image] = []
-    for i, (t, path) in enumerate(chosen):
+    for t, path in chosen:
         with Image.open(path) as src:
             image = src.convert("RGB")
         height = max(1, round(CELL_WIDTH * image.height / image.width))
         cell = image.resize((CELL_WIDTH, height), Image.LANCZOS)
-        _stamp(cell, f"{i + 1} \u00b7 {format_clock(t)}", font)
+        _stamp(cell, format_label(t), font)
         cells.append(cell)
 
     cols = min(COLUMNS, len(cells))

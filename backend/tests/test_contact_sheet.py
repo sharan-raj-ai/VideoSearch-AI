@@ -68,9 +68,9 @@ def test_sheet_recompresses_when_too_large(tmp_path, monkeypatch):
     assert dest.stat().st_size < full
 
 
-def test_format_clock():
-    from src.contact_sheet import format_clock
+def test_format_label_is_plain_seconds():
+    from src.contact_sheet import format_label
 
-    assert format_clock(72.5) == "1:12.5"
-    assert format_clock(0) == "0:00.0"
-    assert format_clock(59.96) == "1:00.0"
+    assert format_label(65.5) == "65.5s"
+    assert format_label(0) == "0.0s"
+    assert format_label(12) == "12.0s"

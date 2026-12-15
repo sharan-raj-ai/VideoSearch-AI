@@ -318,8 +318,8 @@ def test_describe_window_sends_three_images(settings, tmp_path):
     assert seen["model"] == settings.groq_vision_model
     parts = seen["messages"][0]["content"]
     assert parts[0]["type"] == "text"
-    assert "Image 1 at 0:12.0" in parts[0]["text"]
-    assert "Image 3 at 0:14.0" in parts[0]["text"]
+    assert "Image 1 at 12.0s" in parts[0]["text"]
+    assert "Image 3 at 14.0s" in parts[0]["text"]
     images = [p for p in parts if p["type"] == "image_url"]
     assert len(images) == 3
     assert images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
@@ -409,5 +409,16 @@ def test_verify_propagates_errors(settings, tmp_path, monkeypatch):
 def test_verify_prompt_contract():
     from src.ai_service import VERIFY_PROMPT
 
-    for needle in ("1..n", "JSON", "verdicts", "candidate", "match", "timestamp", "explanation", "unsure"):
+    for needle in (
+        "1..n",
+        "JSON",
+        "verdicts",
+        "candidate",
+        "match",
+        "timestamp",
+        "explanation",
+        "unsure",
+        "seconds",
+        "null",
+    ):
         assert needle in VERIFY_PROMPT
