@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     rerank_model: str = Field(default="jina-reranker-v3.5")
     transcription_model: str = Field(default="whisper-large-v3-turbo")
     caption_model: str = Field(default="meta-llama/llama-4-scout-17b-16e-instruct")
+    groq_vision_model: str = Field(default="", description="Groq vision model for event search; empty = not chosen yet")
+    groq_text_model: str = Field(default="openai/gpt-oss-20b", description="Groq text model for query rewriting")
 
     # --- Pipeline behaviour ---
     frame_extraction_fps: float = Field(default=1.0, gt=0, le=5)
