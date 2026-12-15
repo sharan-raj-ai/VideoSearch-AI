@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { api } from '@/lib/api';
 import type { JobStatusResponse } from '@/types/api';
 
@@ -9,42 +9,47 @@ interface ProcessingStatusProps {
     onComplete: () => void;
 }
 
+// Thresholds follow the progress values reported by the backend worker.
 const STEPS = [
     { id: 1, label: 'Validating video', threshold: 0.1 },
-    { id: 2, label: 'Extracting frames', threshold: 0.3 },
-    { id: 3, label: 'Analyzing visuals', threshold: 0.6 },
-    { id: 4, label: 'Processing audio', threshold: 0.8 },
-    { id: 5, label: 'Building index', threshold: 1.0 },
+    { id: 2, label: 'Sampling frames, removing near-duplicates', threshold: 0.12 },
+    { id: 3, label: 'Embedding frames', threshold: 0.65 },
+    { id: 4, label: 'Transcribing and indexing audio', threshold: 1.0 },
 ];
 
 export default function ProcessingStatus({ videoId, onComplete }: ProcessingStatusProps) {
     const [status, setStatus] = useState<JobStatusResponse | null>(null);
     const [error, setError] = useState<string | null>(null);
 
-    const fetchStatus = useCallback(async () => {
-        try {
-            const data = await api.getJobStatus(videoId);
-            setStatus(data);
-
-            if (data.status === 'completed') {
-                onComplete();
-            } else if (data.status === 'failed') {
-                setError(data.error || 'Processing failed');
-            }
-        } catch (err) {
-            console.error('Failed to fetch status:', err);
-        }
-    }, [videoId, onComplete]);
-
     useEffect(() => {
-        fetchStatus();
-        const interval = setInterval(() => {
-            if (status?.status !== 'completed' && status?.status !== 'failed') {
-                fetchStatus();
+        let cancelled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const poll = async () => {
+            try {
+                const data = await api.getJobStatus(videoId);
+                if (cancelled) return;
+                setStatus(data);
+                if (data.status === 'completed') {
+                    onComplete();
+                    return;
+                }
+                if (data.status === 'failed') {
+                    setError(data.error || 'Processing failed');
+                    return;
+                }
+            } catch (err) {
+                console.error('Failed to fetch status:', err);
             }
-        }, 2000);
-        return () => clearInterval(interval);
-    }, [fetchStatus, status?.status]);
+            if (!cancelled) timer = setTimeout(poll, 2000);
+        };
+
+        timer = setTimeout(poll, 0);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [videoId, onComplete]);
 
     const progress = status?.progress ?? 0;
 

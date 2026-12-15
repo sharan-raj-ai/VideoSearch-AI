@@ -16,10 +16,11 @@ export default function SearchResults({ results, query, onTimestampClick }: Sear
         return `${mins}:${secs.toString().padStart(2, '0')}`;
     };
 
+    // Scores are relative to the best hit (best = 1.0), so colour by rank strength.
     const getScoreColor = (score: number): string => {
-        if (score >= 0.8) return 'var(--success)';
-        if (score >= 0.6) return 'var(--warning)';
-        return 'var(--error)';
+        if (score >= 0.95) return 'var(--success)';
+        if (score >= 0.9) return 'var(--warning)';
+        return 'var(--text-secondary)';
     };
 
     if (results.length === 0) {
@@ -111,9 +112,9 @@ export default function SearchResults({ results, query, onTimestampClick }: Sear
                         {/* Score */}
                         <div className="shrink-0 text-right">
                             <div className="text-lg font-semibold" style={{ color: getScoreColor(result.score) }}>
-                                {Math.round(result.score * 100)}%
+                                #{index + 1}
                             </div>
-                            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>match</div>
+                            <div className="text-xs" style={{ color: 'var(--text-muted)' }}>rank</div>
                         </div>
                     </button>
                 ))}

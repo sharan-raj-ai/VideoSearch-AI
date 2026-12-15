@@ -20,8 +20,8 @@ export default function VideoPlayer({ videoId, seekToTimestamp }: VideoPlayerPro
     useEffect(() => {
         if (seekToTimestamp !== null && seekToTimestamp !== undefined && videoRef.current) {
             videoRef.current.currentTime = seekToTimestamp;
-            videoRef.current.play();
-            setIsPlaying(true);
+            // isPlaying is updated by the <video> onPlay handler.
+            videoRef.current.play().catch(() => undefined);
         }
     }, [seekToTimestamp]);
 

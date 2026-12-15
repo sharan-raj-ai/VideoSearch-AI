@@ -13,6 +13,7 @@ export interface JobStatusResponse {
     job_id: string;
     video_id: string;
     status: JobStatus;
+    stage: string;
     progress: number;
     frames_processed: number;
     total_frames: number;
@@ -21,14 +22,19 @@ export interface JobStatusResponse {
     error: string | null;
 }
 
+export type SearchMode = 'dense' | 'hybrid' | 'rerank';
+
 export interface SearchRequest {
     video_id: string;
     query: string;
     top_k?: number;
+    mode?: SearchMode;
 }
 
 export interface SearchResult {
     timestamp: number;
+    end: number | null;
+    /** Relevance relative to the best hit (best = 1.0). */
     score: number;
     type: 'visual' | 'audio';
     thumbnail_url: string | null;
@@ -38,6 +44,7 @@ export interface SearchResult {
 export interface SearchResponse {
     query: string;
     video_id: string;
+    mode: SearchMode;
     results: SearchResult[];
     total_results: number;
 }
@@ -46,5 +53,6 @@ export interface HealthResponse {
     status: string;
     qdrant: boolean;
     redis: boolean;
+    missing_api_keys: string[];
     timestamp: string;
 }
