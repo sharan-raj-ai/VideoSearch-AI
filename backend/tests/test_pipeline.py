@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+from unittest.mock import MagicMock
 
 import pytest
 from PIL import Image
@@ -118,3 +119,39 @@ def test_failed_probe_cleans_up_and_raises(tmp_path, settings, db, ai):
             settings=settings,
         )
     assert not (settings.temp_dir / "44444444-4444-4444-4444-444444444444").exists()
+
+
+def _patch_worker(monkeypatch, current_job, redis_conn):
+    from src import job_queue, worker
+
+    jq = job_queue.JobQueue(conn=redis_conn)
+    monkeypatch.setattr(job_queue, "get_job_queue", lambda: jq)
+    monkeypatch.setattr(worker, "get_current_job", lambda: current_job)
+    return jq
+
+
+def test_process_video_skips_when_metadata_missing(monkeypatch):
+    import fakeredis
+
+    from src import ai_service, vector_db, worker
+
+    _patch_worker(monkeypatch, MagicMock(), fakeredis.FakeRedis())
+    boom = MagicMock(side_effect=AssertionError("must not index"))
+    monkeypatch.setattr(worker, "index_video", boom)
+    monkeypatch.setattr(ai_service, "get_ai_service", boom)
+    monkeypatch.setattr(vector_db, "get_vector_db", boom)
+    assert worker.process_video("77777777-7777-7777-7777-777777777777", "/nope.mp4") == {}
+    boom.assert_not_called()
+
+
+def test_process_video_indexes_when_not_in_rq_job(monkeypatch):
+    import fakeredis
+
+    from src import ai_service, vector_db, worker
+
+    _patch_worker(monkeypatch, None, fakeredis.FakeRedis())
+    monkeypatch.setattr(ai_service, "get_ai_service", lambda: None)
+    monkeypatch.setattr(vector_db, "get_vector_db", lambda: None)
+    monkeypatch.setattr(worker, "index_video", MagicMock(side_effect=RuntimeError("sentinel")))
+    with pytest.raises(RuntimeError, match="sentinel"):
+        worker.process_video("77777777-7777-7777-7777-777777777777", "/nope.mp4")

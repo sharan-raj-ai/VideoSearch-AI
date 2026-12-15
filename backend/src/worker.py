@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from loguru import logger
+from rq import get_current_job
 
 from .ai_service import AIProvider, AIServiceError
 from .config import Settings, get_settings
@@ -113,6 +114,10 @@ def process_video(video_id: str, video_path: str) -> dict:
     from .vector_db import get_vector_db
 
     queue = get_job_queue()
+    # Inside an RQ job, missing metadata means the video was deleted while queued.
+    if get_current_job() is not None and queue.get_job_status(video_id) is None:
+        logger.info("Video {} was deleted before indexing; skipping", video_id)
+        return {}
 
     def report(fraction: float, stage: str) -> None:
         queue.update_job_progress(video_id, fraction, stage=stage)

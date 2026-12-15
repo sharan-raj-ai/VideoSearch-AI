@@ -222,8 +222,14 @@ def get_video(video_id: str, settings: Settings = Depends(get_settings)):
 
 
 @app.delete("/video/{video_id}", tags=["Videos"])
-def delete_video(video_id: str, settings: Settings = Depends(get_settings), db=Depends(vector_db_dep)):
+def delete_video(
+    video_id: str,
+    settings: Settings = Depends(get_settings),
+    db=Depends(vector_db_dep),
+    queue=Depends(job_queue_dep),
+):
     video_id = _valid_video_id(video_id)
+    job_cancelled = queue.cancel(video_id)  # first, so a worker can't re-index what we delete
     removed = db.delete_video(video_id)
     deleted_file = False
     for path in settings.upload_dir.glob(f"{video_id}_*"):
@@ -231,4 +237,9 @@ def delete_video(video_id: str, settings: Settings = Depends(get_settings), db=D
         deleted_file = True
     for thumb in settings.thumbnails_dir.glob(f"{video_id}_*"):
         thumb.unlink(missing_ok=True)
-    return {"video_id": video_id, "points_deleted": removed, "file_deleted": deleted_file}
+    return {
+        "video_id": video_id,
+        "points_deleted": removed,
+        "file_deleted": deleted_file,
+        "job_cancelled": job_cancelled,
+    }

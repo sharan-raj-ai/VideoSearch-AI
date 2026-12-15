@@ -7,6 +7,7 @@ from typing import Any
 import redis
 from loguru import logger
 from rq import Queue
+from rq.exceptions import NoSuchJobError
 from rq.job import Job
 
 from .config import Settings, get_settings
@@ -96,6 +97,22 @@ class JobQueue:
         except Exception:
             pass
         return data
+
+    def cancel(self, video_id: str) -> bool:
+        """Cancel and delete the RQ job and its metadata. Safe to repeat. True if a job existed."""
+        found = False
+        try:
+            job = Job.fetch(f"video_{video_id}", connection=self.redis)
+            found = True
+            try:
+                job.cancel()
+            except Exception as exc:  # already finished or running: deleting is what matters
+                logger.debug("Cancel of {} skipped: {}", video_id, exc)
+            job.delete()
+        except NoSuchJobError:
+            pass
+        self.redis.delete(self._key(video_id))
+        return found
 
     def health_check(self) -> bool:
         try:

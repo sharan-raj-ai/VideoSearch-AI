@@ -13,6 +13,11 @@ VIDEO = "55555555-5555-5555-5555-555555555555"
 class FakeQueue:
     def __init__(self):
         self.jobs = {}
+        self.cancelled = []
+
+    def cancel(self, video_id):
+        self.cancelled.append(video_id)
+        return video_id in self.jobs
 
     def enqueue_video_processing(self, video_id, path):
         self.jobs[video_id] = {
@@ -130,3 +135,10 @@ def test_status_when_redis_errors_midway_is_503(client):
     client.queue.get_job_status = boom
     r = client.get(f"/status/{VIDEO}")
     assert r.status_code == 503 and r.json()["detail"] == "Job queue unavailable"
+
+
+def test_delete_cancels_job(client):
+    client.queue.enqueue_video_processing(VIDEO, "/tmp/x.mp4")
+    body = client.delete(f"/video/{VIDEO}").json()
+    assert client.queue.cancelled == [VIDEO]
+    assert body["job_cancelled"] is True
