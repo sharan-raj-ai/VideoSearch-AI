@@ -39,9 +39,28 @@ def test_door_ajar_detected(tmp_path):
     assert real and 18.5 <= real[0].start <= 20.0
 
 
+IR_NOISE = 60  # raw pair differences far exceed MOTION_PIXEL_DELTA; only blur/downscale suppress them
+
+
 def test_ir_noise_not_active(tmp_path):
-    wins, _, _ = _run(tmp_path, 60, noise=12)
+    s = Settings(groq_api_key="x", jina_api_key="x", data_dir=tmp_path)
+    frames = synthetic.make_frames(tmp_path / "f", 60, noise=IR_NOISE, fps=FPS)
+    # Control: on raw full-resolution frames the noise WOULD read as motion.
+    raw = [np.asarray(Image.open(p).convert("L"), dtype=np.float32) for _, p in frames[:10]]
+    raw_fracs = [float(np.mean(np.abs(b - a) > s.motion_pixel_delta)) for a, b in zip(raw, raw[1:])]
+    assert min(raw_fracs) >= 10 * s.motion_area_threshold
+    # ...but after load_gray (downscale + blur) it is not.
+    wins, _, _ = _run(tmp_path / "g", 60, noise=IR_NOISE)
     assert [w for w in wins if not w.context] == []
+
+
+def test_cat_detected_under_ir_noise(tmp_path):
+    ev = [(12.0, synthetic.ellipse((400, 300, 445, 330)), 13.0)]
+    wins, _, _ = _run(tmp_path, 60, ev, noise=IR_NOISE)
+    real = [w for w in wins if not w.context]
+    assert len(real) == 1
+    assert real[0].start <= 12.0 and real[0].end >= 13.0
+    assert 12.0 <= real[0].peak <= 13.0
 
 
 def test_no_motion_gives_only_context_windows(tmp_path):
