@@ -5,7 +5,8 @@ import pytest
 import redis
 from rq.job import Job
 
-from src.job_queue import JobQueue
+from src import job_queue
+from src.job_queue import JobCancelled, JobQueue
 
 VIDEO = "66666666-6666-6666-6666-666666666666"
 
@@ -57,3 +58,38 @@ def test_cancel_removes_job_and_metadata(jq):
     assert jq.get_job_status(VIDEO) is None
     assert not Job.exists(f"video_{VIDEO}", connection=jq.redis)
     assert jq.cancel(VIDEO) is False  # idempotent
+
+
+def test_metadata_written_before_job_is_enqueued(jq, monkeypatch):
+    seen = {}
+    real = jq.queue.enqueue
+
+    def spy(*args, **kwargs):
+        seen["status"] = jq.get_job_status(VIDEO)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(jq.queue, "enqueue", spy)
+    jq.enqueue_video_processing(VIDEO, "/tmp/x.mp4")
+    assert seen["status"]["status"] == "pending"
+    assert seen["status"]["job_id"] == f"video_{VIDEO}"
+
+
+def test_enqueue_failure_removes_metadata(jq, monkeypatch):
+    monkeypatch.setattr(jq.queue, "enqueue", MagicMock(side_effect=redis.ConnectionError("down")))
+    with pytest.raises(redis.ConnectionError):
+        jq.enqueue_video_processing(VIDEO, "/tmp/x.mp4")
+    assert jq.get_job_status(VIDEO) is None
+
+
+def test_writes_do_not_recreate_metadata_inside_rq_job(jq, monkeypatch):
+    monkeypatch.setattr(job_queue, "get_current_job", lambda: MagicMock())
+    with pytest.raises(JobCancelled):
+        jq.update_job_progress(VIDEO, 0.5, "x")
+    jq.mark_job_complete(VIDEO, {})
+    jq.mark_job_failed(VIDEO, "boom")
+    assert jq.get_job_status(VIDEO) is None
+
+
+def test_writes_recreate_metadata_outside_rq_job(jq):
+    jq.update_job_progress(VIDEO, 0.5, "x")
+    assert jq.get_job_status(VIDEO)["status"] == "processing"

@@ -155,3 +155,36 @@ def test_process_video_indexes_when_not_in_rq_job(monkeypatch):
     monkeypatch.setattr(worker, "index_video", MagicMock(side_effect=RuntimeError("sentinel")))
     with pytest.raises(RuntimeError, match="sentinel"):
         worker.process_video("77777777-7777-7777-7777-777777777777", "/nope.mp4")
+
+
+def test_process_video_cleans_up_when_deleted_mid_run(monkeypatch, settings, db, vec):
+    import fakeredis
+
+    from src import ai_service, vector_db, worker
+    from src.vector_db import Moment
+
+    vid = "88888888-8888-8888-8888-888888888888"
+    jq = _patch_worker(monkeypatch, MagicMock(), fakeredis.FakeRedis())
+    from src import job_queue
+
+    monkeypatch.setattr(job_queue, "get_current_job", lambda: MagicMock())
+    jq.enqueue_video_processing(vid, "/nope.mp4")
+    settings.thumbnails_dir.mkdir(parents=True, exist_ok=True)
+    thumb = settings.thumbnails_dir / f"{vid}_1.00.jpg"
+    thumb.write_bytes(b"x")
+
+    def fake_index(video_id, path, *, progress, **_):
+        progress(0.1, "sampling")
+        db.upsert([Moment(video_id=vid, type="audio", timestamp=1.0, text="hi", embedding=vec("hi"))])
+        jq.cancel(vid)  # user deletes mid-run
+        progress(0.5, "indexing frames")
+        raise AssertionError("should have been cancelled")
+
+    monkeypatch.setattr(worker, "index_video", fake_index)
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(ai_service, "get_ai_service", lambda: None)
+    monkeypatch.setattr(vector_db, "get_vector_db", lambda: db)
+    assert worker.process_video(vid, "/nope.mp4") == {}
+    assert db.count(vid) == 0
+    assert not thumb.exists()
+    assert jq.get_job_status(vid) is None

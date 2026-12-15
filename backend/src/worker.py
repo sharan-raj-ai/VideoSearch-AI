@@ -110,7 +110,7 @@ def index_video(
 def process_video(video_id: str, video_path: str) -> dict:
     """RQ entry point: wires real services and reports progress to Redis."""
     from .ai_service import get_ai_service
-    from .job_queue import get_job_queue
+    from .job_queue import JobCancelled, get_job_queue
     from .vector_db import get_vector_db
 
     queue = get_job_queue()
@@ -133,6 +133,13 @@ def process_video(video_id: str, video_path: str) -> dict:
         )
         queue.mark_job_complete(video_id, stats)
         return stats
+    except JobCancelled:
+        logger.info("Video {} was deleted during indexing; cleaning up", video_id)
+        settings = get_settings()
+        get_vector_db().delete_video(video_id)
+        for thumb in settings.thumbnails_dir.glob(f"{video_id}_*"):
+            thumb.unlink(missing_ok=True)
+        return {}
     except Exception as exc:
         logger.exception("Indexing failed for {}", video_id)
         queue.mark_job_failed(video_id, str(exc))

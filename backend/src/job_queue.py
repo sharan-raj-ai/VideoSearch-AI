@@ -6,7 +6,7 @@ from typing import Any
 
 import redis
 from loguru import logger
-from rq import Queue
+from rq import Queue, get_current_job
 from rq.exceptions import NoSuchJobError
 from rq.job import Job
 
@@ -17,6 +17,10 @@ METADATA_TTL_SECONDS = 7 * 24 * 3600
 
 class JobQueueError(Exception):
     """Raised when Redis is unavailable."""
+
+
+class JobCancelled(Exception):
+    """Raised inside a running job when its video was deleted (metadata is gone)."""
 
 
 def _now() -> str:
@@ -46,18 +50,12 @@ class JobQueue:
         self.redis.set(self._key(video_id), json.dumps(data), ex=METADATA_TTL_SECONDS)
 
     def enqueue_video_processing(self, video_id: str, video_path: str) -> str:
-        job = self.queue.enqueue(
-            "src.worker.process_video",
-            video_id,
-            video_path,
-            job_id=f"video_{video_id}",
-            job_timeout="2h",
-            result_ttl=86400,
-        )
+        job_id = f"video_{video_id}"
+        # Metadata first: a worker that picks the job up immediately must find it.
         self._set(
             video_id,
             {
-                "job_id": job.id,
+                "job_id": job_id,
                 "video_id": video_id,
                 "status": "pending",
                 "stage": "queued",
@@ -67,21 +65,46 @@ class JobQueue:
                 "stats": None,
             },
         )
+        try:
+            job = self.queue.enqueue(
+                "src.worker.process_video",
+                video_id,
+                video_path,
+                job_id=job_id,
+                job_timeout="2h",
+                result_ttl=86400,
+            )
+        except Exception:
+            self.redis.delete(self._key(video_id))
+            raise
         logger.info("Queued video {}", video_id)
         return job.id
 
+    def _existing_or_new(self, video_id: str) -> dict[str, Any] | None:
+        """Current metadata; None if inside an RQ job and it was deleted (video removed)."""
+        data = self._get(video_id)
+        if data is None and get_current_job() is not None:
+            return None
+        return data or {"video_id": video_id, "created_at": _now()}
+
     def update_job_progress(self, video_id: str, progress: float, stage: str = "") -> None:
-        data = self._get(video_id) or {"video_id": video_id, "created_at": _now()}
+        data = self._existing_or_new(video_id)
+        if data is None:
+            raise JobCancelled(video_id)
         data.update({"status": "processing", "progress": round(progress, 3), "stage": stage})
         self._set(video_id, data)
 
     def mark_job_complete(self, video_id: str, stats: dict[str, Any] | None = None) -> None:
-        data = self._get(video_id) or {"video_id": video_id, "created_at": _now()}
+        data = self._existing_or_new(video_id)
+        if data is None:
+            return
         data.update({"status": "completed", "progress": 1.0, "stage": "completed", "stats": stats})
         self._set(video_id, data)
 
     def mark_job_failed(self, video_id: str, error: str) -> None:
-        data = self._get(video_id) or {"video_id": video_id, "created_at": _now()}
+        data = self._existing_or_new(video_id)
+        if data is None:
+            return
         data.update({"status": "failed", "stage": "failed", "error": error[:500]})
         self._set(video_id, data)
 
