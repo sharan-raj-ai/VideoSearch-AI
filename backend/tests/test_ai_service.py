@@ -422,3 +422,55 @@ def test_verify_prompt_contract():
         "null",
     ):
         assert needle in VERIFY_PROMPT
+
+
+def test_chat_payloads_hide_reasoning_and_cap_tokens(settings, tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        content = seen[-1]["messages"][0]["content"]
+        if isinstance(content, str) and "queries" in content:
+            return _chat_reply('{"queries": ["a"]}')
+        return _chat_reply("A person opens the door.")
+
+    service = make_service(settings, handler)
+    service.describe_window(_frame_files(tmp_path, 1))
+    service.rewrite_query("door")
+    sheet = tmp_path / "s.jpg"
+    sheet.write_bytes(b"\xff\xd8sheet")
+    service.verify("door", [str(sheet)])
+    describe, rewrite, verify = seen
+    assert [p["max_tokens"] for p in (describe, rewrite, verify)] == [200, 200, 400]
+    assert all(p["reasoning_format"] == "hidden" for p in seen)
+
+
+def test_empty_reasoning_format_omits_the_field(settings, tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return _chat_reply("A person.")
+
+    s = settings.model_copy(update={"groq_reasoning_format": ""})
+    make_service(s, handler).describe_window(_frame_files(tmp_path, 1))
+    assert "reasoning_format" not in seen
+
+
+def test_think_blocks_are_stripped_before_parsing(settings, tmp_path):
+    sheet = tmp_path / "s.jpg"
+    sheet.write_bytes(b"\xff\xd8sheet")
+    raw = make_service(settings, lambda r: _chat_reply('<think>blah\nmore</think>{"verdicts": []}')).verify(
+        "q", [str(sheet)]
+    )
+    assert json.loads(raw) == {"verdicts": []}
+    rewrites = make_service(settings, lambda r: _chat_reply('<think>x</think>{"queries": ["a person at the door"]}'))
+    assert rewrites.rewrite_query("door") == ["a person at the door"]
+
+
+def test_describe_stores_only_the_sentence_after_think(settings, tmp_path):
+    service = make_service(settings, lambda r: _chat_reply("<think>x</think>A person opens the door."))
+    assert service.describe_window(_frame_files(tmp_path, 1)) == "A person opens the door."
+    unterminated = make_service(settings, lambda r: _chat_reply("<think>endless reasoning"))
+    with pytest.raises(AIServiceError):
+        unterminated.describe_window(_frame_files(tmp_path, 1))

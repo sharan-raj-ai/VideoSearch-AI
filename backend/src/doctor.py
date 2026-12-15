@@ -82,6 +82,7 @@ def _check_vision(settings: Settings, http: httpx.Client, headers: dict, model_i
             "model": model,
             "temperature": 0,
             "max_tokens": 100,
+            **({"reasoning_format": settings.groq_reasoning_format} if settings.groq_reasoning_format else {}),
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": content}],
         },

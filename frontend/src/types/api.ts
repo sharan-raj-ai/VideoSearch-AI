@@ -15,11 +15,12 @@ export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed';
 export interface IndexStats {
     camera?: 'static' | 'moving';
     events_found?: number;
+    events_described?: number;
     indexed_until?: number;
     duration?: number;
     frames_sampled?: number;
     speech_segments?: number;
-    api_calls?: number;
+    api_calls?: Record<string, number>;
 }
 
 export interface JobStatusResponse {
@@ -57,6 +58,8 @@ export interface SearchResult {
     explanation: string | null;
     thumbnail_url: string | null;
     text: string | null;
+    /** True when this row backs a "found" answer; other rows are only close possibilities. */
+    supports_found: boolean;
 }
 
 export interface SearchResponse {

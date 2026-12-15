@@ -83,8 +83,8 @@ function ResultRow({ result, index, onSeek }: { result: SearchResult; index: num
 
 export default function SearchResults({ response, onSeek }: SearchResultsProps) {
     const { found, results, indexed_until: indexedUntil } = response;
-    const main = found ? results.filter((r) => r.verification !== 'possible') : [];
-    const closest = found ? results.filter((r) => r.verification === 'possible') : results;
+    const main = found ? results.filter((r) => r.supports_found) : [];
+    const closest = found ? results.filter((r) => !r.supports_found) : results;
 
     const notFoundCopy = indexedUntil !== null
         ? `Not found in 0:00–${formatTime(indexedUntil)}`

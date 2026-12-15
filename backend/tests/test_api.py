@@ -179,8 +179,10 @@ def test_search_response_shape(client):
         "explanation",
         "thumbnail_url",
         "text",
+        "supports_found",
     }
     assert result["kind"] == "speech" and result["text"] == "the launch date is in March"
+    assert isinstance(result["supports_found"], bool)
 
 
 def test_indexed_until_null_unless_truncated(client):

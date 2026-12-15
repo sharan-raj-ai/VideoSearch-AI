@@ -96,7 +96,7 @@ npm install && npm run dev                 # terminal 3, http://localhost:3000
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `POST` | `/upload` | Upload a video (mp4, mov, mkv, webm, avi). Indexing starts in the background. |
-| `GET` | `/status/{video_id}` | Indexing progress and stage, plus final stats (camera type, events found, how far it indexed, API call counts). |
+| `GET` | `/status/{video_id}` | Indexing progress and stage, plus final stats (camera type, events found and how many of them got a description, how far it indexed, API call counts). When descriptions were lost to free-tier limits the UI shows "N of M events described" and suggests running again later. |
 | `POST` | `/search` | `{"video_id", "query", "top_k", "mode"}`. `mode` is `dense`, `hybrid`, `rerank` or `verify` (the default when verification is enabled). |
 | `GET` | `/video/{video_id}` | Stream the video. |
 | `DELETE` | `/video/{video_id}` | Delete the video, its thumbnails and its index entries; also cancels any queued or running indexing job (response includes `job_cancelled`). |
@@ -115,14 +115,14 @@ cp eval/queries.example.json eval/queries.json   # fill in video IDs, queries an
 uv run python -m eval.run_eval eval/queries.json
 ```
 
-The script prints the table below as Markdown. A hit counts if its timestamp falls inside a labelled window, with ±2 s tolerance. Found precision and false alarms are reported for `rerank` and `verify` only, because `dense` and `hybrid` always return their top results.
+The script prints the table below as Markdown. A hit counts if its timestamp falls inside a labelled window, with ±2 s tolerance. Found precision and false alarms are reported for `rerank` and `verify` only, because `dense` and `hybrid` always return their top results; found precision shows – when a mode never answered found. The script waits for the Groq rate limit instead of giving up, and **Degraded** counts searches where an AI step (query rewrite, rerank or the double-check) failed and the answer fell back, so a non-zero value means that row is not measuring the full mode.
 
-| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| dense | – | – | – | – | – | – | – |
-| hybrid | – | – | – | – | – | – | – |
-| rerank | – | – | – | – | – | – | – |
-| verify | – | – | – | – | – | – | – |
+| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency | Degraded |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| dense | – | – | – | – | – | – | – | – |
+| hybrid | – | – | – | – | – | – | – | – |
+| rerank | – | – | – | – | – | – | – | – |
+| verify | – | – | – | – | – | – | – | – |
 
 *Not run yet: the owner fills this table from their own labelled set of CCTV and phone clips.* Jump error is the median distance in seconds between the jump point and the labelled event start.
 
@@ -130,7 +130,7 @@ The script prints the table below as Markdown. A hit counts if its timestamp fal
 
 ```bash
 cd backend
-uv run pytest -q   # 190 tests: event windows, retrieval and fusion, verification, API, provider clients, full FFmpeg pipeline
+uv run pytest -q   # 206 tests: event windows, retrieval and fusion, verification, API, provider clients, full FFmpeg pipeline
 uv run ruff check . && uv run ruff format --check .
 
 cd ../frontend
@@ -141,7 +141,7 @@ The tests use an in-memory Qdrant, a deterministic fake AI provider, synthetic v
 
 ## Configuration
 
-Everything is set through environment variables. See [`backend/.env.example`](backend/.env.example). Model names are configurable, so if a provider renames a model you can update it there.
+Everything is set through environment variables. See [`backend/.env.example`](backend/.env.example). Model names are configurable, so if a provider renames a model you can update it there. Blank values in `.env` fall back to the defaults. `GROQ_REASONING_FORMAT` (default `hidden`) is sent on the describe, rewrite and double-check calls so reasoning models keep their `<think>` text out of the reply; set it to an empty value only if your model rejects the field (`python -m src.doctor` shows this). Any leftover `<think>` blocks are stripped anyway.
 
 ## Project layout
 

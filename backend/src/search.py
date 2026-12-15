@@ -41,6 +41,7 @@ class Hit:
     verification: Verification
     explanation: str | None
     score: float  # relative relevance in [0, 1]; the best hit is 1.0
+    supports_found: bool = True  # may be listed as a match when `found` is true
 
 
 @dataclass
@@ -104,7 +105,8 @@ def _retrieve(queries: list[str], video_id: str, db: VectorDB, ai: AIProvider, u
         for cand in found:
             by_id.setdefault(cand["id"], cand)
         rankings.append([c["id"] for c in found])
-    return {i: by_id[i] for i in order_by_score(rrf(rankings))}
+    fused = order_by_score(rrf(rankings))[:CANDIDATE_POOL]  # several queries must not inflate the rerank pool
+    return {i: by_id[i] for i in fused}
 
 
 def _passes(cand: dict, scores: dict[str, float], settings: Settings) -> bool:
@@ -114,6 +116,17 @@ def _passes(cand: dict, scores: dict[str, float], settings: Settings) -> bool:
         return False
     threshold = settings.speech_min_score if cand["kind"] == "speech" else settings.unverified_min_score
     return score >= threshold
+
+
+def _usage(ai: AIProvider) -> dict[str, int]:
+    usage = getattr(ai, "usage", None)
+    return dict(usage()) if callable(usage) else {}
+
+
+def _log_spend(mode: str, query: str, before: dict[str, int], after: dict[str, int]) -> None:
+    """One info line with this question's provider usage (Groq/Jina calls, Jina tokens); no keys, no query text."""
+    delta = {k: after[k] - before.get(k, 0) for k in after if after[k] - before.get(k, 0)}
+    logger.info("Search spend: mode={} query_chars={} usage={}", mode, len(query), delta)
 
 
 def search_video(
@@ -128,6 +141,7 @@ def search_video(
 ) -> SearchOutcome:
     if mode not in MODES:
         raise ValueError(f"Unknown search mode: {mode}")
+    usage_before = _usage(ai)
     smart = mode in ("rerank", "verify")
     degraded = False
 
@@ -172,14 +186,15 @@ def search_video(
         pool = confirmed + speech + [c for c in pool if c["id"] not in chosen]
     top = pool[:top_k]
 
-    if mode in ("dense", "hybrid"):
-        found = bool(top)
-    elif verified:
-        found = any(status(c) == "confirmed" for c in top) or any(
-            c["kind"] == "speech" and _passes(c, scores, settings) for c in top
-        )
-    else:
-        found = any(_passes(c, scores, settings) for c in top)
+    def supports(cand: dict) -> bool:
+        """Whether this row can be listed as a match when the answer is "found"."""
+        if not smart:
+            return True  # dense / hybrid make no found decision; every returned row is a candidate match
+        if verified:
+            return status(cand) == "confirmed" or (cand["kind"] == "speech" and _passes(cand, scores, settings))
+        return _passes(cand, scores, settings)
+
+    found = any(supports(c) for c in top)
 
     # Rank-based relevance relative to the best hit (RRF-style decay), so scores
     # mean the same thing in every mode.
@@ -201,6 +216,8 @@ def search_video(
                 verification=state,
                 explanation=(verdict.explanation or None) if verdict else None,
                 score=relevance(rank),
+                supports_found=supports(c),
             )
         )
+    _log_spend(mode, query, usage_before, _usage(ai))
     return SearchOutcome(hits=hits, found=found, indexed_until=indexed_until, degraded=degraded)

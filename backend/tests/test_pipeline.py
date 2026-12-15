@@ -140,7 +140,7 @@ def test_describe_failure_keeps_window(tmp_path, settings, db, ai):
     stats = _index(_event_clip(tmp_path), settings, db, ai)
     assert stats["events_found"] >= 1
     events = _events(db)
-    assert len(events) == stats["events_found"]
+    assert len(events) >= stats["events_found"]
     assert all(m.text is None and not m.has_text_vector and m.has_image_vector for m in events)
 
 
@@ -192,6 +192,32 @@ def test_delete_removes_frames_dir(tmp_path, settings, db, ai):
     finally:
         main.app.dependency_overrides.clear()
     assert not frames.exists()
+
+
+def test_quiet_clip_context_windows_are_indexed_but_not_counted(tmp_path, settings, db, ai):
+    from tests import synthetic
+
+    stats = _index(synthetic.make_video(tmp_path, 10, noise=2), settings, db, ai)
+    assert stats["events_found"] == 0
+    assert stats["events_described"] == 0
+    assert _events(db)  # the quiet-camera placeholder stays searchable
+
+
+def test_events_described_counts_described_event_windows(tmp_path, settings, db, ai):
+    stats = _index(_event_clip(tmp_path), settings, db, ai)
+    assert stats["events_found"] >= 1
+    assert stats["events_described"] == stats["events_found"]
+
+
+def test_events_described_drops_when_descriptions_fail(tmp_path, settings, db, ai):
+    from src.ai_service import AIServiceError
+
+    def boom(frames):
+        raise AIServiceError("vision down")
+
+    ai.describe_window = boom
+    stats = _index(_event_clip(tmp_path), settings, db, ai)
+    assert stats["events_found"] >= 1 and stats["events_described"] == 0
 
 
 def test_stats_contains_api_calls(tmp_path, settings, db, ai):

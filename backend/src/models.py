@@ -65,6 +65,7 @@ class SearchResult(BaseModel):
     explanation: str | None = None
     thumbnail_url: str | None = None
     text: str | None = Field(default=None, description="Frame description, or transcript text")
+    supports_found: bool = Field(default=True, description="May be listed as a match when found is true")
 
 
 class SearchResponse(BaseModel):

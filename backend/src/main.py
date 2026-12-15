@@ -256,6 +256,7 @@ def search(
             explanation=h.explanation,
             thumbnail_url=f"/thumbnails/{h.thumbnail}" if h.thumbnail else None,
             text=h.text,
+            supports_found=h.supports_found,
         )
         for h in outcome.hits
     ]

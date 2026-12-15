@@ -9,6 +9,7 @@ Everything goes through `AIService`, so tests can swap in a fake with the same m
 
 import base64
 import json
+import re
 import threading
 from collections.abc import Sequence
 from pathlib import Path
@@ -30,6 +31,14 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 GROQ_QUOTA_MESSAGE = "Groq daily limit reached, try again tomorrow or use another key"
 JINA_QUOTA_MESSAGE = "Jina free token balance used up, create a new free key at https://jina.ai"
+
+
+THINK_BLOCK = re.compile(r"<think>.*?</think>|<think>.*\Z", re.DOTALL)
+
+
+def strip_reasoning(text: str) -> str:
+    """Remove `<think>...</think>` blocks (and an unterminated trailing one) that Qwen3-style models emit."""
+    return THINK_BLOCK.sub("", text).strip()
 
 
 class AIServiceError(Exception):
@@ -316,6 +325,12 @@ class AIService:
         self._count(counter)
         return response.json()
 
+    def _chat_extras(self, max_tokens: int) -> dict:
+        extras: dict = {"max_tokens": max_tokens}
+        if self.settings.groq_reasoning_format:
+            extras["reasoning_format"] = self.settings.groq_reasoning_format
+        return extras
+
     @staticmethod
     def _image_part(path: str) -> dict:
         encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
@@ -330,7 +345,7 @@ class AIService:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise AIServiceError("Groq chat returned an unexpected response") from exc
-        return content if isinstance(content, str) else ""
+        return strip_reasoning(content) if isinstance(content, str) else ""
 
     def describe_window(self, frames: list[tuple[float, str]]) -> str:
         """Describe an event window from up to 3 `(time, image_path)` frames."""
@@ -344,6 +359,7 @@ class AIService:
             "model": self.settings.groq_vision_model,
             "messages": [{"role": "user", "content": parts}],
             "temperature": 0,
+            **self._chat_extras(200),
         }
         text = self._chat_content(payload, "groq_vision").strip()
         if not text:
@@ -357,6 +373,7 @@ class AIService:
             "messages": [{"role": "user", "content": REWRITE_PROMPT.format(query=query)}],
             "response_format": {"type": "json_object"},
             "temperature": 0.3,
+            **self._chat_extras(200),
         }
         try:
             data = json.loads(self._chat_content(payload, "groq_text"))
@@ -387,6 +404,7 @@ class AIService:
             "messages": [{"role": "user", "content": parts}],
             "response_format": {"type": "json_object"},
             "temperature": 0,
+            **self._chat_extras(400),
         }
         return self._chat_content(payload, "groq_vision")
 

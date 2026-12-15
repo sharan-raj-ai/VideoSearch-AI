@@ -510,3 +510,88 @@ def test_static_no_motion_clip_not_found(db, ai, vec, settings):
     assert len(seen[0]) == 2
     assert outcome.found is False
     assert [h.verification for h in outcome.hits] == ["possible", "possible"]
+
+
+# --- supports_found, pool cap, spend logging ----------------------------------------------
+
+
+def test_confirmed_and_unverified_mix_marks_only_confirmed(scene, ai, settings):
+    settings.verify_top_n = 1
+    ai.verify_reply = verdicts((1, True, 12.0))
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    by_text = {h.text: h for h in outcome.hits}
+    assert by_text[DOOR].verification == "confirmed" and by_text[DOOR].supports_found is True
+    assert by_text[CAR].verification == "unverified" and by_text[CAR].supports_found is False  # scored 0.5, unchecked
+    assert by_text[SPEECH].supports_found is False  # scored 0.0, below SPEECH_MIN_SCORE
+
+
+def test_speech_passing_threshold_supports_found_when_verified(scene, ai, settings):
+    ai.rerank_scores = {DOOR: 0.9, CAR: 0.5, DOG: 0.1, SPEECH: 0.8}
+    ai.verify_reply = verdicts((1, False, None), (2, False, None), (3, False, None))
+    outcome = search_video("door", VIDEO, 5, scene, ai, settings)
+    by_text = {h.text: h for h in outcome.hits}
+    assert by_text[SPEECH].supports_found is True and outcome.found is True
+    assert not any(h.supports_found for h in outcome.hits if h.kind == "event")  # all "possible"
+
+
+def test_unverified_path_supports_found_by_threshold(scene, ai, settings):
+    settings.enable_verification = False
+    by_text = {h.text: h for h in search_video("door", VIDEO, 5, scene, ai, settings).hits}
+    assert by_text[DOOR].supports_found is True
+    assert by_text[CAR].supports_found is True  # 0.5 >= UNVERIFIED_MIN_SCORE
+    assert by_text[DOG].supports_found is False  # 0.1
+
+
+def test_dense_and_hybrid_hits_all_support_found(indexed, ai, settings):
+    hits = search_video("revenue", VIDEO, 3, indexed, ai, settings, mode="hybrid").hits
+    assert hits and all(h.supports_found for h in hits)
+
+
+class _PoolDB:
+    """Returns a disjoint 30-candidate list per query."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def candidates(self, video_id, vector, sparse, limit, use_sparse=True):
+        self.calls += 1
+        n = self.calls
+        return [
+            {
+                "id": f"q{n}-{i}",
+                "kind": "event",
+                "start": n * 1000.0 + i * 10,
+                "end": n * 1000.0 + i * 10 + 2,
+                "peak": n * 1000.0 + i * 10 + 1,
+                "text": f"event {n}-{i}",
+                "thumbnail": None,
+            }
+            for i in range(limit)
+        ]
+
+
+def test_rerank_pool_is_capped_after_fusion(ai, settings):
+    from src.search import CANDIDATE_POOL
+
+    ai.rewrites = {"q": ["r1", "r2", "r3"]}
+    docs = []
+    real = ai.rerank
+    ai.rerank = lambda query, documents: (docs.append(len(documents)), real(query, documents))[1]
+    outcome = search_video("q", VIDEO, 5, _PoolDB(), ai, settings, mode="rerank")
+    assert outcome.hits
+    assert docs and docs[0] <= CANDIDATE_POOL
+
+
+def test_search_logs_usage_delta_without_query_text(scene, ai, settings):
+    from loguru import logger
+
+    ai.verify_reply = verdicts((1, True, 12.0))
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="INFO")
+    try:
+        search_video("hidden door words", VIDEO, 5, scene, ai, settings)
+    finally:
+        logger.remove(sink)
+    line = next(m for m in messages if "Search spend" in m)
+    assert "'verify': 1" in line and "query_chars=17" in line
+    assert "hidden" not in line

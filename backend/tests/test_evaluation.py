@@ -5,6 +5,7 @@ from src.evaluation import (
     first_relevant_rank,
     format_table,
     found_precision,
+    found_precision_if_answered,
     is_relevant,
     jump_error,
     median_jump_error,
@@ -68,12 +69,32 @@ def test_recall_and_mrr_ignore_negative_cases():
 
 def test_format_table_dashes_for_missing_values():
     rows = [
-        EvalRow("dense", 0.5, 1.0, 0.7, None, None, None, 0.123),
-        EvalRow("verify", 0.5, 1.0, 0.7, 2.0, 0.75, 0.0, 1.5),
+        EvalRow("dense", 0.5, 1.0, 0.7, None, None, None, 0.123, 0),
+        EvalRow("verify", 0.5, 1.0, 0.7, 2.0, 0.75, 0.0, 1.5, 3),
     ]
     lines = format_table(rows).splitlines()
     assert lines[0] == (
-        "| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency |"
+        "| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency | Degraded |"
     )
-    assert lines[2] == "| dense | 0.50 | 1.00 | 0.70 | – | – | – | 123 ms |"
-    assert lines[3] == "| verify | 0.50 | 1.00 | 0.70 | 2.0 s | 0.75 | 0.00 | 1500 ms |"
+    assert lines[2] == "| dense | 0.50 | 1.00 | 0.70 | – | – | – | 123 ms | 0 |"
+    assert lines[3] == "| verify | 0.50 | 1.00 | 0.70 | 2.0 s | 0.75 | 0.00 | 1500 ms | 3 |"
+
+
+def test_found_precision_is_none_when_mode_never_answered_found():
+    assert found_precision_if_answered([(False, True), (False, False)]) is None
+    assert found_precision_if_answered([]) is None
+    assert found_precision_if_answered([(True, True), (False, False)]) == 1.0
+    assert found_precision([(False, True)]) == 0.0  # the metric itself keeps 0.0
+
+
+def test_run_eval_uses_waiting_limiter_and_counts_degraded(monkeypatch):
+    """The eval must wait on the Groq limiter, not give up (fast_retry) and silently measure a degraded mode."""
+    from eval import run_eval
+    from src.ai_service import AIService
+    from src.config import Settings
+
+    settings = Settings(groq_api_key="x", jina_api_key="x", groq_search_rpm=7, _env_file=None)
+    service = run_eval.build_ai(settings)
+    assert isinstance(service, AIService)
+    assert service._groq_max_wait is None  # waits for a slot instead of raising RateLimitBusy
+    assert service.http.timeout.read == 120.0

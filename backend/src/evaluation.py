@@ -59,6 +59,13 @@ def false_alarm_rate(found_on_negatives: Sequence[bool]) -> float:
     return sum(found_on_negatives) / len(found_on_negatives) if found_on_negatives else 0.0
 
 
+def found_precision_if_answered(outcomes: Sequence[tuple[bool, bool]]) -> float | None:
+    """`found_precision`, or None when the mode never answered found=true (nothing to measure)."""
+    if not any(found for found, _ in outcomes):
+        return None
+    return found_precision(outcomes)
+
+
 def median_jump_error(errors: Sequence[float]) -> float | None:
     return statistics.median(errors) if errors else None
 
@@ -73,6 +80,7 @@ class EvalRow:
     found_precision: float | None
     false_alarms: float | None
     latency: float | None  # seconds
+    degraded: int = 0  # searches where an AI step failed and the answer fell back
 
 
 def format_table(rows: Sequence[EvalRow]) -> str:
@@ -82,8 +90,9 @@ def format_table(rows: Sequence[EvalRow]) -> str:
         return "–" if value is None else template.format(value)
 
     lines = [
-        "| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency "
+        "| Degraded |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in rows:
         cells = [
@@ -95,6 +104,7 @@ def format_table(rows: Sequence[EvalRow]) -> str:
             fmt(r.found_precision, "{:.2f}"),
             fmt(r.false_alarms, "{:.2f}"),
             fmt(None if r.latency is None else r.latency * 1000, "{:.0f} ms"),
+            str(r.degraded),
         ]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines)

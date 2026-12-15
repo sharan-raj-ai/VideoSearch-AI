@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     transcription_model: str = Field(default="whisper-large-v3-turbo")
     groq_vision_model: str = Field(default="qwen/qwen3.8-27b", description="Groq vision model (multi-image + JSON)")
     groq_text_model: str = Field(default="openai/gpt-oss-20b", description="Groq text model for query rewriting")
+    groq_reasoning_format: str = Field(
+        default="hidden", description="Sent as reasoning_format on chat calls so models keep reasoning out of replies"
+    )
 
     # --- Pipeline behaviour ---
     analysis_fps: float = Field(default=2.0, gt=0, le=5, description="Frames sampled per second for event analysis")
@@ -71,7 +74,8 @@ class Settings(BaseSettings):
 
     log_level: str = Field(default="INFO")
 
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # env_ignore_empty: a blank `GROQ_VISION_MODEL=` in .env must keep the default, not disable the feature
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

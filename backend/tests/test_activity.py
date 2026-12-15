@@ -142,7 +142,8 @@ def test_shot_cut_splits(tmp_path):
     assert any(abs(w.end - 6.0) < 1e-6 for w in wins)
     assert any(abs(w.start - 6.0) < 1e-6 for w in wins)
     dists = [_hist_distance(a, b) for a, b in zip(grays, grays[1:])]
-    print("cut distance", dists[11], "max within shot", max(d for i, d in enumerate(dists) if i != 11))
+    within_shot = max(d for i, d in enumerate(dists) if i != 11)
+    assert dists[11] > _settings(tmp_path).shot_cut_threshold > within_shot
 
 
 def test_moving_pieces_max_6s(tmp_path):

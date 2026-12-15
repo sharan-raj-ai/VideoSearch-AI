@@ -5,7 +5,7 @@ import type { SearchResponse, SearchResult } from '@/types/api';
 
 const row = (over: Partial<SearchResult> = {}): SearchResult => ({
   kind: 'event', start: 65, end: 70, timestamp: 67, score: 1,
-  verification: 'confirmed', explanation: 'A person opens the door', thumbnail_url: null, text: null,
+  verification: 'confirmed', explanation: 'A person opens the door', thumbnail_url: null, text: null, supports_found: true,
   ...over,
 });
 
@@ -36,7 +36,7 @@ describe('SearchResults', () => {
 
   it('keeps possible rows out of the main list when found', () => {
     render(<SearchResults response={response({
-      results: [row(), row({ verification: 'possible', explanation: 'maybe a door', start: 30, end: 33, timestamp: 31 })],
+      results: [row(), row({ verification: 'possible', explanation: 'maybe a door', start: 30, end: 33, timestamp: 31, supports_found: false })],
     })} onSeek={vi.fn()} />);
     const details = screen.getByText('Closest possibilities').closest('details')!;
     expect(details).not.toHaveAttribute('open');
@@ -45,20 +45,26 @@ describe('SearchResults', () => {
     expect(screen.getAllByText('Possible match')).toHaveLength(1);
   });
 
-  it('shows speech and unverified rows in the main list', () => {
+  it('lists speech and unverified rows in the main list only when they support the answer', () => {
     render(<SearchResults response={response({
-      results: [row({ kind: 'speech', verification: 'unverified', explanation: null, text: 'open the door', start: 3, end: 4, timestamp: 3 })],
+      results: [
+        row({ kind: 'speech', verification: 'unverified', explanation: null, text: 'open the door', start: 3, end: 4, timestamp: 3 }),
+        row({ verification: 'unverified', explanation: null, text: 'a car passes', start: 30, end: 33, timestamp: 31, supports_found: false }),
+      ],
     })} onSeek={vi.fn()} />);
-    expect(screen.getByText('Unverified')).toBeInTheDocument();
+    expect(screen.getAllByText('Unverified')).toHaveLength(2);
+    const details = screen.getByText('Closest possibilities').closest('details')!;
+    expect(within(details).getByText(/a car passes/)).toBeInTheDocument();
+    expect(within(details).queryByText(/open the door/)).not.toBeInTheDocument();
     expect(screen.getByText(/open the door/)).toBeInTheDocument();
-    expect(screen.queryByText('Closest possibilities')).not.toBeInTheDocument();
+    expect(screen.getByText('1').closest('p')).toHaveTextContent('1 match for "door"');
   });
 
   it('renders not found with possibilities in a closed details', () => {
     const onSeek = vi.fn();
     render(<SearchResults response={response({
       found: false,
-      results: [row({ verification: 'possible' })],
+      results: [row({ verification: 'possible', supports_found: false })],
     })} onSeek={onSeek} />);
     expect(screen.getByRole('heading', { name: 'Not found in this video' })).toBeInTheDocument();
     const details = screen.getByText('Closest possibilities').closest('details')!;

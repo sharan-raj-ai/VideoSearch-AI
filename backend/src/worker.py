@@ -78,6 +78,8 @@ def index_video(
         camera, windows, indexed_until = find_windows(frames, meta["duration"], settings)
 
         total = len(windows)
+        events_found = sum(1 for w in windows if not w.context)  # quiet-camera placeholders are not events
+        events_described = 0
         batch = settings.embedding_batch_size
         for first in range(0, total, batch):
             chunk = windows[first : first + batch]
@@ -99,6 +101,7 @@ def index_video(
                 progress(0.15 + 0.60 * done / total, f"describing events {done}/{total}")
 
             described = [i for i, d in enumerate(descriptions) if d]
+            events_described += sum(1 for i in described if not chunk[i].context)
             text_vectors = ai.embed_texts([descriptions[i] for i in described]) if described else []
             by_index = dict(zip(described, text_vectors))
             image_vectors = ai.embed_images([path for _, path in peaks])
@@ -155,7 +158,8 @@ def index_video(
         after = _usage(ai)
         stats = {
             "camera": camera,
-            "events_found": total,
+            "events_found": events_found,
+            "events_described": events_described,
             "speech_segments": len(speech),
             "indexed_until": indexed_until,
             "duration": meta["duration"],
