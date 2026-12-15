@@ -63,10 +63,9 @@ Requires Python 3.11+, Node 20+ and FFmpeg.
 docker compose up -d qdrant redis          # infrastructure only
 
 cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
-uvicorn src.main:app --reload              # terminal 1
-rq worker videos --url redis://localhost:6380/0   # terminal 2
+uv sync                                    # installs runtime + dev deps into .venv (install uv: https://docs.astral.sh/uv/)
+uv run uvicorn src.main:app --reload       # terminal 1
+uv run rq worker videos --url redis://localhost:6380/0   # terminal 2
 
 cd ../frontend
 npm install && npm run dev                 # terminal 3, http://localhost:3000
@@ -110,8 +109,8 @@ The script prints Recall@1, Recall@5, MRR and median latency per mode as a Markd
 
 ```bash
 cd backend
-pytest -q          # 38 tests: retrieval logic, API, provider clients, full FFmpeg pipeline
-ruff check . && ruff format --check .
+uv run pytest -q   # 38 tests: retrieval logic, API, provider clients, full FFmpeg pipeline
+uv run ruff check . && uv run ruff format --check .
 ```
 
 The tests use an in-memory Qdrant, a deterministic fake AI provider and a mocked HTTP transport, so they need no API keys or network. CI runs them along with the frontend lint and build on every push.

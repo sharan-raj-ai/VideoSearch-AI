@@ -1,6 +1,0 @@
-line-length = 120
-target-version = "py311"
-
-[lint]
-select = ["E", "F", "I", "B", "UP", "SIM"]
-ignore = ["B008", "B905"]  # Depends()/File() defaults are intended; zip() lengths are checked by design
