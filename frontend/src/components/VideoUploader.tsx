@@ -196,6 +196,10 @@ export default function VideoUploader({ onUploadComplete }: VideoUploaderProps) 
                 )}
             </div>
 
+            <p className="text-xs mt-3 text-center" style={{ color: 'var(--text-muted)' }}>
+                Footage is sent to Groq and Jina for analysis.
+            </p>
+
             {error && (
                 <div
                     className="mt-4 p-3 rounded-lg text-sm"

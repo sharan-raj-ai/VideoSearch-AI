@@ -12,12 +12,23 @@ export type SeekRequest = { time: number; nonce: number };
 
 export type JobStatus = 'pending' | 'processing' | 'completed' | 'failed';
 
+export interface IndexStats {
+    camera?: 'static' | 'moving';
+    events_found?: number;
+    indexed_until?: number;
+    duration?: number;
+    frames_sampled?: number;
+    speech_segments?: number;
+    api_calls?: number;
+}
+
 export interface JobStatusResponse {
     job_id: string;
     video_id: string;
     status: JobStatus;
     stage: string;
     progress: number;
+    stats: IndexStats | null;
     frames_processed: number;
     total_frames: number;
     created_at: string;
@@ -25,7 +36,9 @@ export interface JobStatusResponse {
     error: string | null;
 }
 
-export type SearchMode = 'dense' | 'hybrid' | 'rerank';
+export type SearchMode = 'dense' | 'hybrid' | 'rerank' | 'verify';
+
+export type Verification = 'confirmed' | 'possible' | 'unverified';
 
 export interface SearchRequest {
     video_id: string;
@@ -35,19 +48,25 @@ export interface SearchRequest {
 }
 
 export interface SearchResult {
-    timestamp: number;
+    kind: 'event' | 'speech';
+    start: number;
     end: number | null;
-    /** Relevance relative to the best hit (best = 1.0). */
+    timestamp: number;
     score: number;
-    type: 'visual' | 'audio';
+    verification: Verification;
+    explanation: string | null;
     thumbnail_url: string | null;
-    transcript_snippet: string | null;
+    text: string | null;
 }
 
 export interface SearchResponse {
     query: string;
     video_id: string;
     mode: SearchMode;
+    found: boolean;
+    /** Non-null only when indexing was truncated. */
+    indexed_until: number | null;
+    duration: number | null;
     results: SearchResult[];
     total_results: number;
 }

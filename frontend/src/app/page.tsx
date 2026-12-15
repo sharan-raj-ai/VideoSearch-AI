@@ -7,18 +7,19 @@ import {
   ProcessingStatus,
   SearchBar,
   VideoPlayer,
-  SearchResults
+  SearchResults,
+  IndexSummary
 } from '@/components';
 import { api, APIError } from '@/lib/api';
-import type { UploadResponse, SearchResult, SeekRequest } from '@/types/api';
+import type { UploadResponse, SearchResponse, SeekRequest, IndexStats } from '@/types/api';
 
 type AppState = 'upload' | 'processing' | 'ready';
 
 export default function Home() {
   const [appState, setAppState] = useState<AppState>('upload');
   const [videoId, setVideoId] = useState<string | null>(null);
-  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
-  const [lastQuery, setLastQuery] = useState('');
+  const [searchResponse, setSearchResponse] = useState<SearchResponse | null>(null);
+  const [indexStats, setIndexStats] = useState<IndexStats | null>(null);
   const [isSearching, setIsSearching] = useState(false);
   const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null);
   const seekNonce = useRef(0);
@@ -30,7 +31,8 @@ export default function Home() {
     setError(null);
   }, []);
 
-  const handleProcessingComplete = useCallback(() => {
+  const handleProcessingComplete = useCallback((stats: IndexStats | null) => {
+    setIndexStats(stats);
     setAppState('ready');
   }, []);
 
@@ -38,15 +40,14 @@ export default function Home() {
     if (!videoId) return;
 
     setIsSearching(true);
-    setLastQuery(query);
     setError(null);
 
     try {
       const response = await api.search({ video_id: videoId, query, top_k: 10 });
-      setSearchResults(response.results);
+      setSearchResponse(response);
     } catch (err) {
       setError(err instanceof APIError ? err.message : 'Search failed');
-      setSearchResults([]);
+      setSearchResponse(null);
     } finally {
       setIsSearching(false);
     }
@@ -60,8 +61,8 @@ export default function Home() {
   const handleNewVideo = () => {
     setAppState('upload');
     setVideoId(null);
-    setSearchResults([]);
-    setLastQuery('');
+    setSearchResponse(null);
+    setIndexStats(null);
     setSeekRequest(null);
     setError(null);
   };
@@ -162,9 +163,13 @@ export default function Home() {
                     <span className="w-2 h-2 rounded-full" style={{ background: 'var(--success)' }} />
                     Ready
                   </span>
-                  <span className="text-sm" style={{ color: 'var(--text-muted)' }}>
-                    Video indexed successfully
-                  </span>
+                  {indexStats ? (
+                    <IndexSummary stats={indexStats} />
+                  ) : (
+                    <span className="text-sm" style={{ color: 'var(--text-muted)' }}>
+                      Video indexed successfully
+                    </span>
+                  )}
                 </div>
                 <button onClick={handleNewVideo} className="btn btn-secondary">
                   Upload new video
@@ -188,12 +193,8 @@ export default function Home() {
                     </div>
                   )}
 
-                  {lastQuery ? (
-                    <SearchResults
-                      results={searchResults}
-                      query={lastQuery}
-                      onTimestampClick={handleSeek}
-                    />
+                  {searchResponse ? (
+                    <SearchResults response={searchResponse} onSeek={handleSeek} />
                   ) : (
                     <div className="card p-12 text-center">
                       <div className="icon-box-lg mx-auto mb-4" style={{ background: 'var(--bg-elevated)' }}>

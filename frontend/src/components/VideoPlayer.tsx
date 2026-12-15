@@ -2,6 +2,7 @@
 
 import { useRef, useEffect, useState } from 'react';
 import { api } from '@/lib/api';
+import { formatTime } from '@/lib/format';
 import type { SeekRequest } from '@/types/api';
 
 interface VideoPlayerProps {
@@ -57,12 +58,6 @@ export default function VideoPlayer({ videoId, seekTo }: VideoPlayerProps) {
             videoRef.current.currentTime = time;
             setCurrentTime(time);
         }
-    };
-
-    const formatTime = (seconds: number): string => {
-        const mins = Math.floor(seconds / 60);
-        const secs = Math.floor(seconds % 60);
-        return `${mins}:${secs.toString().padStart(2, '0')}`;
     };
 
     return (

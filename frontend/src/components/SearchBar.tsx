@@ -18,7 +18,7 @@ export default function SearchBar({ onSearch, isLoading = false, disabled = fals
         }
     };
 
-    const suggestions = ['person speaking', 'outdoor scene', 'red object', 'walking'];
+    const suggestions = ['someone opens the door', 'a person walks in', 'a car arrives', 'lights turn on'];
 
     return (
         <div className="card p-6">

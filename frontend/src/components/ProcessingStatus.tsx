@@ -2,21 +2,13 @@
 
 import { useState, useEffect } from 'react';
 import { api, APIError } from '@/lib/api';
-import type { JobStatusResponse } from '@/types/api';
+import type { IndexStats, JobStatusResponse } from '@/types/api';
 
 interface ProcessingStatusProps {
     videoId: string;
-    onComplete: () => void;
+    onComplete: (stats: IndexStats | null) => void;
     onRestart: () => void;
 }
-
-// Thresholds follow the progress values reported by the backend worker.
-const STEPS = [
-    { id: 1, label: 'Validating video', threshold: 0.1 },
-    { id: 2, label: 'Sampling frames, removing near-duplicates', threshold: 0.12 },
-    { id: 3, label: 'Embedding frames', threshold: 0.65 },
-    { id: 4, label: 'Transcribing and indexing audio', threshold: 1.0 },
-];
 
 export default function ProcessingStatus({ videoId, onComplete, onRestart }: ProcessingStatusProps) {
     const [status, setStatus] = useState<JobStatusResponse | null>(null);
@@ -33,7 +25,7 @@ export default function ProcessingStatus({ videoId, onComplete, onRestart }: Pro
                 if (cancelled) return;
                 setStatus(data);
                 if (data.status === 'completed') {
-                    onComplete();
+                    onComplete(data.stats ?? null);
                     return;
                 }
                 if (data.status === 'failed') {
@@ -61,16 +53,6 @@ export default function ProcessingStatus({ videoId, onComplete, onRestart }: Pro
 
     const progress = status?.progress ?? 0;
 
-    const getStepStatus = (threshold: number): 'done' | 'active' | 'pending' => {
-        const prevThreshold = STEPS.find(s => s.threshold === threshold)?.id === 1
-            ? 0
-            : STEPS[STEPS.findIndex(s => s.threshold === threshold) - 1]?.threshold ?? 0;
-
-        if (progress >= threshold) return 'done';
-        if (progress > prevThreshold) return 'active';
-        return 'pending';
-    };
-
     return (
         <div className="card p-8">
             {/* Header */}
@@ -96,47 +78,12 @@ export default function ProcessingStatus({ videoId, onComplete, onRestart }: Pro
                     </div>
                 </div>
 
-                {/* Steps */}
-                <div className="space-y-3 pt-4">
-                    {STEPS.map((step) => {
-                        const stepStatus = getStepStatus(step.threshold);
-                        return (
-                            <div key={step.id} className="flex items-center gap-3">
-                                <div
-                                    className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-medium"
-                                    style={{
-                                        background: stepStatus === 'done'
-                                            ? 'var(--success)'
-                                            : stepStatus === 'active'
-                                                ? 'var(--accent)'
-                                                : 'var(--bg-elevated)',
-                                        color: stepStatus === 'pending' ? 'var(--text-muted)' : 'white'
-                                    }}
-                                >
-                                    {stepStatus === 'done' ? '✓' : step.id}
-                                </div>
-                                <span
-                                    className="text-sm"
-                                    style={{
-                                        color: stepStatus === 'pending'
-                                            ? 'var(--text-muted)'
-                                            : 'var(--text-primary)'
-                                    }}
-                                >
-                                    {step.label}
-                                </span>
-                                {stepStatus === 'active' && (
-                                    <span
-                                        className="ml-auto text-xs animate-pulse"
-                                        style={{ color: 'var(--accent)' }}
-                                    >
-                                        In progress...
-                                    </span>
-                                )}
-                            </div>
-                        );
-                    })}
-                </div>
+                {/* Current stage, as reported by the backend */}
+                {status?.stage && !error && (
+                    <p className="text-sm animate-pulse" style={{ color: 'var(--text-primary)' }} aria-live="polite">
+                        {status.stage}
+                    </p>
+                )}
             </div>
 
             {/* Error */}
