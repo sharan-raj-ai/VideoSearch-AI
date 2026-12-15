@@ -1,4 +1,17 @@
-from src.evaluation import first_relevant_rank, is_relevant, mrr, recall_at_k
+from src.evaluation import (
+    EvalCase,
+    EvalRow,
+    false_alarm_rate,
+    first_relevant_rank,
+    format_table,
+    found_precision,
+    is_relevant,
+    jump_error,
+    median_jump_error,
+    mrr,
+    positive_ranks,
+    recall_at_k,
+)
 
 
 def test_relevance_window_with_tolerance():
@@ -17,3 +30,50 @@ def test_recall_and_mrr():
     assert recall_at_k(ranks, 5) == 0.75
     assert abs(mrr(ranks) - (1 + 1 / 3 + 0 + 1 / 2) / 4) < 1e-9
     assert recall_at_k([], 5) == 0.0
+
+
+def test_found_precision():
+    assert found_precision([(True, True), (True, False), (False, False), (False, True)]) == 0.5
+    assert found_precision([(False, True)]) == 0.0
+    assert found_precision([]) == 0.0
+
+
+def test_false_alarm_rate():
+    assert false_alarm_rate([True, False, False, False]) == 0.25
+    assert false_alarm_rate([]) == 0.0
+
+
+def test_median_jump_error():
+    assert median_jump_error([1.0, 3.0, 2.0]) == 2.0
+    assert median_jump_error([1.0, 3.0]) == 2.0
+    assert median_jump_error([]) is None
+
+
+def test_jump_error_uses_nearest_window_start():
+    assert jump_error(50.0, [(12.0, 18.0), (45.0, 60.0)]) == 5.0
+    assert jump_error(10.0, [(12.0, 18.0), (45.0, 60.0)]) == 2.0
+
+
+def test_recall_and_mrr_ignore_negative_cases():
+    # None for a negative case must not be passed in: callers use positive_ranks
+    cases = [
+        EvalCase("v", "a", [(1.0, 2.0)]),
+        EvalCase("v", "b", []),
+        EvalCase("v", "c", [(5.0, 6.0)]),
+    ]
+    ranks = [1, None, None]
+    assert positive_ranks(cases, ranks) == [1, None]
+    assert recall_at_k(positive_ranks(cases, ranks), 1) == 0.5
+
+
+def test_format_table_dashes_for_missing_values():
+    rows = [
+        EvalRow("dense", 0.5, 1.0, 0.7, None, None, None, 0.123),
+        EvalRow("verify", 0.5, 1.0, 0.7, 2.0, 0.75, 0.0, 1.5),
+    ]
+    lines = format_table(rows).splitlines()
+    assert lines[0] == (
+        "| Mode | Recall@1 | Recall@5 | MRR | Jump error | Found precision | False alarms | Median latency |"
+    )
+    assert lines[2] == "| dense | 0.50 | 1.00 | 0.70 | – | – | – | 123 ms |"
+    assert lines[3] == "| verify | 0.50 | 1.00 | 0.70 | 2.0 s | 0.75 | 0.00 | 1500 ms |"

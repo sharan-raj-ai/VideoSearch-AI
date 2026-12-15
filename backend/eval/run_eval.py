@@ -5,7 +5,8 @@ Usage (from backend/, with Qdrant running and the videos already indexed):
     python -m eval.run_eval eval/queries.json
 
 queries.json format (see eval/queries.example.json):
-    [{"video_id": "...", "query": "...", "relevant": [[start_s, end_s], ...]}, ...]
+    [{"video_id": "...", "query": "...", "relevant": [[start_s, end_s], ...]}
+    (use "relevant": [] for a negative case: the event never happens), ...]
 
 Prints a Markdown table you can paste into the README.
 """
@@ -17,11 +18,25 @@ from pathlib import Path
 
 from src.ai_service import get_ai_service
 from src.config import get_settings
-from src.evaluation import EvalCase, first_relevant_rank, mrr, recall_at_k
-from src.search import search_video
+from src.evaluation import (
+    EvalCase,
+    EvalRow,
+    false_alarm_rate,
+    first_relevant_rank,
+    format_table,
+    found_precision,
+    is_relevant,
+    jump_error,
+    median_jump_error,
+    mrr,
+    positive_ranks,
+    recall_at_k,
+)
+from src.search import MODES, search_video
 from src.vector_db import get_vector_db
 
-MODES = ("dense", "hybrid", "rerank")
+# Only these modes make a found / not-found decision.
+FOUND_MODES = ("rerank", "verify")
 
 
 def load_cases(path: Path) -> list[EvalCase]:
@@ -42,21 +57,40 @@ def main() -> None:
 
     rows = []
     for mode in args.modes:
-        ranks, latencies = [], []
+        ranks, latencies, jump_errors = [], [], []
+        outcomes, negative_found = [], []
         for case in cases:
             started = time.perf_counter()
-            hits = search_video(case.query, case.video_id, 10, db, ai, settings, mode=mode).hits
+            outcome = search_video(case.query, case.video_id, 10, db, ai, settings, mode=mode)
             latencies.append(time.perf_counter() - started)
+            hits = outcome.hits
             ranks.append(first_relevant_rank([h.timestamp for h in hits], case.relevant, args.tolerance))
+            top_relevant = bool(hits) and is_relevant(hits[0].timestamp, case.relevant, args.tolerance)
+            if case.relevant:
+                outcomes.append((outcome.found, top_relevant))
+                if top_relevant:
+                    jump_errors.append(jump_error(hits[0].timestamp, case.relevant))
+            else:
+                negative_found.append(outcome.found)
             time.sleep(args.pause)
         latencies.sort()
-        rows.append((mode, recall_at_k(ranks, 1), recall_at_k(ranks, 5), mrr(ranks), latencies[len(latencies) // 2]))
+        pos = positive_ranks(cases, ranks)
+        has_found = mode in FOUND_MODES
+        rows.append(
+            EvalRow(
+                mode,
+                recall_at_k(pos, 1) if pos else None,
+                recall_at_k(pos, 5) if pos else None,
+                mrr(pos) if pos else None,
+                median_jump_error(jump_errors),
+                found_precision(outcomes) if has_found and outcomes else None,
+                false_alarm_rate(negative_found) if has_found and negative_found else None,
+                latencies[len(latencies) // 2] if latencies else None,
+            )
+        )
 
     print(f"\n{len(cases)} queries, ±{args.tolerance:g} s tolerance\n")
-    print("| Mode | Recall@1 | Recall@5 | MRR | Median latency |")
-    print("| --- | --- | --- | --- | --- |")
-    for mode, r1, r5, m, lat in rows:
-        print(f"| {mode} | {r1:.2f} | {r5:.2f} | {m:.2f} | {lat * 1000:.0f} ms |")
+    print(format_table(rows))
 
 
 if __name__ == "__main__":

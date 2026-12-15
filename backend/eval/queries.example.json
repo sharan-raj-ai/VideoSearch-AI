@@ -8,5 +8,10 @@
     "video_id": "replace-with-your-video-id",
     "query": "drone shot over a forest",
     "relevant": [[12.0, 18.0], [131.0, 140.0]]
+  },
+  {
+    "video_id": "replace-with-your-video-id",
+    "query": "a person riding a unicycle",
+    "relevant": []
   }
 ]
