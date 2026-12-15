@@ -14,12 +14,7 @@ class JobStatus(StrEnum):
     FAILED = "failed"
 
 
-class ResultType(StrEnum):
-    VISUAL = "visual"
-    AUDIO = "audio"
-
-
-SearchMode = Literal["dense", "hybrid", "rerank"]
+SearchMode = Literal["dense", "hybrid", "rerank", "verify"]
 
 
 class SearchRequest(BaseModel):
@@ -27,7 +22,7 @@ class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=500, description="Natural language query")
     top_k: int = Field(default=5, ge=1, le=20)
     mode: SearchMode | None = Field(
-        default=None, description="dense | hybrid | rerank (default: rerank if enabled, else hybrid)"
+        default=None, description="dense | hybrid | rerank | verify (default: verify if enabled, else rerank)"
     )
 
     @field_validator("query")
@@ -61,18 +56,24 @@ class JobStatusResponse(BaseModel):
 
 
 class SearchResult(BaseModel):
-    timestamp: float = Field(..., description="Start of the moment, in seconds")
-    end: float | None = Field(default=None, description="End of the moment (audio segments)")
+    kind: Literal["event", "speech"]
+    start: float = Field(..., description="Start of the moment, in seconds")
+    end: float | None = Field(default=None, description="End of the moment")
+    timestamp: float = Field(..., description="The jump point, in seconds")
     score: float = Field(..., ge=0.0, le=1.0, description="Relevance relative to the best hit (best = 1.0)")
-    type: ResultType
+    verification: Literal["confirmed", "possible", "unverified"]
+    explanation: str | None = None
     thumbnail_url: str | None = None
-    transcript_snippet: str | None = Field(default=None, description="Transcript text, or frame caption")
+    text: str | None = Field(default=None, description="Frame description, or transcript text")
 
 
 class SearchResponse(BaseModel):
     query: str
     video_id: str
     mode: SearchMode
+    found: bool
+    indexed_until: float | None = Field(default=None, description="Set only when indexing was truncated")
+    duration: float | None = None
     results: list[SearchResult] = Field(default_factory=list)
     total_results: int = 0
 

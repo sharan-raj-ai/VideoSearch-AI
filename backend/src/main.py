@@ -18,13 +18,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
+from .cache import AnswerCache
 from .config import SUPPORTED_VIDEO_FORMATS, Settings, get_settings
 from .job_queue import JobQueueError
 from .models import (
     HealthResponse,
     JobStatus,
     JobStatusResponse,
-    ResultType,
     SearchRequest,
     SearchResponse,
     SearchResult,
@@ -54,6 +54,12 @@ def job_queue_dep():
     from .job_queue import get_job_queue
 
     return get_job_queue()
+
+
+def answer_cache_dep():
+    from .job_queue import get_job_queue
+
+    return AnswerCache(get_job_queue().redis)
 
 
 def _valid_video_id(video_id: str) -> str:
@@ -190,35 +196,83 @@ def job_status(video_id: str, queue=Depends(job_queue_dep)):
     )
 
 
+def _job_stats(queue, video_id: str) -> dict:
+    """Job stats, or {} when missing or Redis is unavailable (search must still work)."""
+    try:
+        return (queue.get_job_status(video_id) or {}).get("stats") or {}
+    except (redis.RedisError, JobQueueError) as exc:
+        logger.warning("Could not read job stats: {}", exc)
+        return {}
+
+
+def _number(value) -> float | None:
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
 @app.post("/search", response_model=SearchResponse, tags=["Search"])
 def search(
-    request: SearchRequest, settings: Settings = Depends(get_settings), db=Depends(vector_db_dep), ai=Depends(ai_dep)
+    request: SearchRequest,
+    settings: Settings = Depends(get_settings),
+    db=Depends(vector_db_dep),
+    ai=Depends(ai_dep),
+    queue=Depends(job_queue_dep),
+    cache: AnswerCache = Depends(answer_cache_dep),
 ):
-    from .ai_service import AIServiceError
+    from .ai_service import AIServiceError, QuotaExceededError
     from .search import search_video
 
     video_id = _valid_video_id(request.video_id)
     if db.count(video_id) == 0:
         raise HTTPException(404, "Video not found or not indexed yet")
-    mode = request.mode or ("rerank" if settings.enable_rerank else "hybrid")
+    mode = request.mode or ("verify" if settings.enable_verification else "rerank")
+    stats = _job_stats(queue, video_id)
+    duration = _number(stats.get("duration"))
+    indexed_until = _number(stats.get("indexed_until"))
+    truncated = (
+        indexed_until if indexed_until is not None and duration is not None and indexed_until < duration else None
+    )
+
+    cached = cache.get(video_id, mode, request.top_k, request.query)
+    if cached:
+        return SearchResponse(**cached)
+
     try:
-        outcome = search_video(request.query, video_id, request.top_k, db, ai, settings, mode=mode)
+        outcome = search_video(
+            request.query, video_id, request.top_k, db, ai, settings, mode=mode, indexed_until=truncated
+        )
+    except QuotaExceededError as exc:
+        raise HTTPException(429, str(exc)) from exc
     except AIServiceError as exc:
         raise HTTPException(502, f"AI provider error: {exc}") from exc
     results = [
         SearchResult(
-            timestamp=h.timestamp,
+            kind=h.kind,
+            start=h.start,
             end=h.end,
+            timestamp=h.timestamp,
             score=h.score,
-            type=ResultType.VISUAL if h.kind == "event" else ResultType.AUDIO,
+            verification=h.verification,
+            explanation=h.explanation,
             thumbnail_url=f"/thumbnails/{h.thumbnail}" if h.thumbnail else None,
-            transcript_snippet=h.text,
+            text=h.text,
         )
         for h in outcome.hits
     ]
-    return SearchResponse(
-        query=request.query, video_id=request.video_id, mode=mode, results=results, total_results=len(results)
+    response = SearchResponse(
+        query=request.query,
+        video_id=request.video_id,
+        mode=mode,
+        found=outcome.found,
+        indexed_until=outcome.indexed_until,
+        duration=duration,
+        results=results,
+        total_results=len(results),
     )
+    if not outcome.degraded:
+        cache.put(
+            video_id, mode, request.top_k, request.query, response.model_dump(mode="json"), settings.answer_cache_ttl
+        )
+    return response
 
 
 @app.get("/video/{video_id}", tags=["Videos"])
@@ -234,10 +288,12 @@ def delete_video(
     settings: Settings = Depends(get_settings),
     db=Depends(vector_db_dep),
     queue=Depends(job_queue_dep),
+    cache: AnswerCache = Depends(answer_cache_dep),
 ):
     video_id = _valid_video_id(video_id)
     job_cancelled = queue.cancel(video_id)  # first, so a worker can't re-index what we delete
     removed = db.delete_video(video_id)
+    cache.drop_video(video_id)
     deleted_file = False
     for path in settings.upload_dir.glob(f"{video_id}_*"):
         path.unlink(missing_ok=True)

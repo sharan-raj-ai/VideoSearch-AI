@@ -397,7 +397,8 @@ _service: AIService | None = None
 def get_ai_service() -> AIService:
     global _service
     if _service is None:
-        _service = AIService()
+        settings = get_settings()
+        _service = AIService(settings, fast_retry=True, groq_rpm=settings.groq_search_rpm)
         logger.info(
             "AI service ready (embeddings: {}, reranker: {}, ASR: {})",
             _service.settings.embedding_model,
