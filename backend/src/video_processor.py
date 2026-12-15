@@ -1,5 +1,5 @@
 """
-FFmpeg and image helpers: probe, frame sampling with near-duplicate removal,
+FFmpeg and image helpers: probe, frame sampling,
 thumbnails, and audio extraction in Whisper-sized chunks.
 """
 
@@ -8,7 +8,6 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from loguru import logger
 from PIL import Image
 
 from .config import SUPPORTED_VIDEO_FORMATS, Settings, get_settings
@@ -28,38 +27,14 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess:
         raise VideoProcessingError(f"{cmd[0]} failed: {stderr}") from exc
 
 
-def dhash(image_path: str, size: int = 8) -> int:
-    """64-bit difference hash: robust to small changes like compression noise."""
-    with Image.open(image_path) as img:
-        small = img.convert("L").resize((size + 1, size), Image.Resampling.LANCZOS)
-        pixels = list(small.tobytes())
-    bits = 0
-    for row in range(size):
-        for col in range(size):
-            left = pixels[row * (size + 1) + col]
-            right = pixels[row * (size + 1) + col + 1]
-            bits = (bits << 1) | (1 if left > right else 0)
-    return bits
-
-
-def hamming(a: int, b: int) -> int:
-    return bin(a ^ b).count("1")
-
-
-def select_distinct_frames(frames: list[tuple[float, str]], threshold: int, max_gap: float) -> list[tuple[float, str]]:
-    """
-    Drop frames that look almost the same as the last kept frame, but keep at least
-    one frame every `max_gap` seconds so long static shots stay searchable.
-    """
-    kept: list[tuple[float, str]] = []
-    last_hash: int | None = None
-    last_time = float("-inf")
-    for timestamp, path in frames:
-        current = dhash(path)
-        if last_hash is None or hamming(current, last_hash) > threshold or timestamp - last_time >= max_gap:
-            kept.append((timestamp, path))
-            last_hash, last_time = current, timestamp
-    return kept
+def frames_between(frames_dir: Path, start: float, end: float, fps: float) -> list[tuple[float, str]]:
+    """Frames in `frames_dir` with start <= timestamp <= end (inclusive), oldest first."""
+    found = []
+    for frame in sorted(Path(frames_dir).glob("frame_*.jpg")):
+        timestamp = (int(frame.stem.split("_")[-1]) - 1) / fps  # ffmpeg numbers from 1
+        if start - 1e-6 <= timestamp <= end + 1e-6:
+            found.append((timestamp, str(frame)))
+    return found
 
 
 class VideoProcessor:
@@ -94,8 +69,11 @@ class VideoProcessor:
         }
 
     def extract_frames(self, video_path: str, out_dir: Path) -> list[tuple[float, str]]:
-        """Sample frames at the configured FPS. Returns (timestamp_seconds, path)."""
-        fps = self.settings.frame_extraction_fps
+        """
+        Sample frames at ANALYSIS_FPS into `out_dir`, scaled to ANALYSIS_FRAME_WIDTH wide
+        (aspect ratio kept). Returns (timestamp_seconds, path).
+        """
+        fps = self.settings.analysis_fps
         out_dir.mkdir(parents=True, exist_ok=True)
         _run(
             [
@@ -105,7 +83,7 @@ class VideoProcessor:
                 "-i",
                 video_path,
                 "-vf",
-                f"fps={fps},scale='min(768,iw)':-2",
+                f"fps={fps},scale={self.settings.analysis_frame_width}:-2",
                 "-q:v",
                 "3",
                 "-y",
@@ -115,15 +93,8 @@ class VideoProcessor:
         frames = []
         for frame in sorted(out_dir.glob("frame_*.jpg")):
             index = int(frame.stem.split("_")[-1])  # ffmpeg numbers from 1
-            frames.append((round((index - 1) / fps, 2), str(frame)))
+            frames.append(((index - 1) / fps, str(frame)))
         return frames
-
-    def distinct_frames(self, video_path: str, out_dir: Path) -> tuple[list[tuple[float, str]], int]:
-        """Sample frames, then drop near-duplicates. Returns (kept, total_sampled)."""
-        frames = self.extract_frames(video_path, out_dir)
-        kept = select_distinct_frames(frames, self.settings.frame_dedup_threshold, self.settings.frame_max_gap_seconds)
-        logger.info("Frames: {} sampled, {} kept after near-duplicate removal", len(frames), len(kept))
-        return kept, len(frames)
 
     @staticmethod
     def make_thumbnail(frame_path: str, dest: Path, width: int = 320) -> str:

@@ -8,33 +8,15 @@ import pytest
 from PIL import Image
 
 from src.search import search_video
-from src.video_processor import VideoProcessingError, VideoProcessor, dhash, hamming, select_distinct_frames
+from src.video_processor import VideoProcessingError, VideoProcessor, frames_between
 from src.worker import index_video
 
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 
 
-def _solid(path, color):
-    Image.new("RGB", (64, 48), color).save(path)
+def _solid(path, color, size=(64, 48)):
+    Image.new("RGB", size, color).save(path)
     return str(path)
-
-
-def test_dhash_identical_vs_different(tmp_path):
-    red = _solid(tmp_path / "r.jpg", "red")
-    red2 = _solid(tmp_path / "r2.jpg", "red")
-    stripes = tmp_path / "s.jpg"
-    img = Image.new("RGB", (64, 48), "white")
-    for x in range(0, 64, 8):
-        img.paste("black", (x, 0, x + 4, 48))
-    img.save(stripes)
-    assert hamming(dhash(red), dhash(red2)) == 0
-    assert hamming(dhash(red), dhash(str(stripes))) > 6
-
-
-def test_select_distinct_frames_keeps_changes_and_max_gap(tmp_path):
-    frames = [(float(t), _solid(tmp_path / f"{t}.jpg", "red")) for t in range(25)]
-    kept = select_distinct_frames(frames, threshold=6, max_gap=10)
-    assert [t for t, _ in kept] == [0.0, 10.0, 20.0]
 
 
 @pytest.fixture
@@ -93,8 +75,9 @@ def test_index_video_end_to_end(sample_video, settings, db, ai):
         progress=lambda f, s: stages.append((f, s)),
     )
 
-    assert stats["frames_sampled"] >= 6
-    assert stats["frames_indexed"] < stats["frames_sampled"]  # static red frames were collapsed
+    assert stats["frames_sampled"] >= 12
+    assert stats["frames_indexed"] == stats["frames_sampled"]  # every sampled frame is kept
+    assert settings.frames_dir(video_id).is_dir()  # frames stay on disk for later tasks
     assert stats["segments_indexed"] == 2
     assert db.count(video_id) == stats["frames_indexed"] + 2
     assert stages[-1] == (1.0, "completed")
@@ -104,6 +87,42 @@ def test_index_video_end_to_end(sample_video, settings, db, ai):
     hits = search_video("pattern", video_id, 3, db, ai, mode="hybrid")
     assert hits[0].type == "audio"
     assert hits[0].timestamp == 3.5
+
+
+def test_extract_frames_2fps_keeps_aspect(tmp_path, settings):
+    video = tmp_path / "portrait.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=360x640:d=3:r=10",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            str(video),
+        ],
+        check=True,
+    )
+    out = tmp_path / "frames"
+    frames = VideoProcessor(settings).extract_frames(str(video), out)
+    assert [t for t, _ in frames] == [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    for _, path in frames:
+        with Image.open(path) as img:
+            assert img.width == 640
+            assert abs(img.height - 1138) <= 2
+
+
+def test_frames_between_inclusive(tmp_path):
+    for i in range(1, 9):  # 2 fps: t = 0.0 .. 3.5
+        _solid(tmp_path / f"frame_{i:06d}.jpg", "red")
+    got = frames_between(tmp_path, 1.0, 2.5, 2.0)
+    assert [t for t, _ in got] == [1.0, 1.5, 2.0, 2.5]
+    assert got[0][1].endswith("frame_000003.jpg")
+    assert frames_between(tmp_path, 10.0, 12.0, 2.0) == []
 
 
 def test_failed_probe_cleans_up_and_raises(tmp_path, settings, db, ai):

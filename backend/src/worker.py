@@ -3,8 +3,8 @@ Background indexing job (run by an RQ worker).
 
 Pipeline per video:
 1. Probe the file.
-2. Sample frames, drop near-duplicates, make thumbnails.
-3. Embed kept frames in batches (optionally caption them for keyword search).
+2. Sample frames (kept on disk), make thumbnails.
+3. Embed every sampled frame in batches.
 4. Transcribe audio in chunks, embed the segments.
 5. Store everything in Qdrant.
 """
@@ -15,7 +15,7 @@ from pathlib import Path
 from loguru import logger
 from rq import get_current_job
 
-from .ai_service import AIProvider, AIServiceError
+from .ai_service import AIProvider
 from .config import Settings, get_settings
 from .vector_db import Moment, VectorDB
 from .video_processor import VideoProcessor
@@ -45,7 +45,7 @@ def index_video(
         meta = processor.probe(video_path)
 
         progress(0.10, "sampling frames")
-        frames, sampled = processor.distinct_frames(video_path, work_dir / "frames")
+        frames = processor.extract_frames(video_path, settings.frames_dir(video_id))
 
         visual: list[Moment] = []
         batch = settings.embedding_batch_size
@@ -53,12 +53,6 @@ def index_video(
             chunk = frames[start : start + batch]
             vectors = ai.embed_images([path for _, path in chunk])
             for (timestamp, path), vector in zip(chunk, vectors):
-                caption = None
-                if settings.enable_frame_captions:
-                    try:
-                        caption = ai.caption_image(path)
-                    except AIServiceError as exc:
-                        logger.warning("Caption failed at {}s: {}", timestamp, exc)
                 thumb = processor.make_thumbnail(path, settings.thumbnails_dir / f"{video_id}_{timestamp:.2f}.jpg")
                 visual.append(
                     Moment(
@@ -66,7 +60,6 @@ def index_video(
                         type="visual",
                         timestamp=timestamp,
                         embedding=vector,
-                        text=caption,
                         thumbnail=thumb,
                     )
                 )
@@ -96,7 +89,7 @@ def index_video(
 
         progress(1.0, "completed")
         stats = {
-            "frames_sampled": sampled,
+            "frames_sampled": len(frames),
             "frames_indexed": len(visual),
             "segments_indexed": len(audio),
             "duration": meta["duration"],

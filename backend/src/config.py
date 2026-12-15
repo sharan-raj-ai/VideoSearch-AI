@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables."""
 
     # --- API keys (both have free tiers, no card needed) ---
-    groq_api_key: str = Field(default="", description="Groq API key (transcription + optional captions)")
+    groq_api_key: str = Field(default="", description="Groq API key (transcription + vision)")
     jina_api_key: str = Field(default="", description="Jina AI API key (embeddings + reranker)")
 
     # --- Models (override if a provider renames or retires a model) ---
@@ -25,34 +25,39 @@ class Settings(BaseSettings):
     embedding_dimension: int = Field(default=1024)
     rerank_model: str = Field(default="jina-reranker-v3.5")
     transcription_model: str = Field(default="whisper-large-v3-turbo")
-    caption_model: str = Field(default="meta-llama/llama-4-scout-17b-16e-instruct")
-    groq_vision_model: str = Field(default="", description="Groq vision model for event search; empty = not chosen yet")
+    groq_vision_model: str = Field(default="qwen/qwen3.8-27b", description="Groq vision model (multi-image + JSON)")
     groq_text_model: str = Field(default="openai/gpt-oss-20b", description="Groq text model for query rewriting")
 
     # --- Pipeline behaviour ---
-    frame_extraction_fps: float = Field(default=1.0, gt=0, le=5)
-    frame_dedup_threshold: int = Field(
-        default=6,
-        ge=0,
-        le=64,
-        description="Max Hamming distance (of 64) at which a frame counts as a near-duplicate of the last kept frame",
+    analysis_fps: float = Field(default=2.0, gt=0, le=5, description="Frames sampled per second for event analysis")
+    analysis_frame_width: int = Field(default=640, ge=64, description="Sampled frames are scaled to this width")
+    motion_pixel_delta: int = Field(default=25, ge=1, description="Grey-level change that counts a pixel as moved")
+    motion_area_threshold: float = Field(
+        default=0.002, ge=0, description="Fraction of moved pixels that marks activity"
     )
-    frame_max_gap_seconds: float = Field(
-        default=10.0,
-        gt=0,
-        description="Keep at least one frame this often, even in static scenes",
-    )
-    enable_frame_captions: bool = Field(
-        default=False,
-        description="Caption kept frames with a vision LLM (keyword search + reranking for visuals)",
-    )
+    window_merge_gap: float = Field(default=2.0, ge=0)
+    window_pad: float = Field(default=1.0, ge=0)
+    static_max_window: float = Field(default=8.0, gt=0)
+    moving_max_window: float = Field(default=6.0, gt=0)
+    context_every: float = Field(default=60.0, gt=0)
+    shot_cut_threshold: float = Field(default=0.5, ge=0)
+    max_events_per_video: int = Field(default=80, ge=1)
+    enable_query_rewrite: bool = Field(default=True)
+    enable_verification: bool = Field(default=True)
+    verify_top_n: int = Field(default=3, ge=1)
+    sheet_max_frames: int = Field(default=8, ge=1)
+    speech_min_score: float = Field(default=0.3)
+    unverified_min_score: float = Field(default=0.3)
+    groq_index_rpm: int = Field(default=20, ge=0, description="Groq requests/minute while indexing (0 = unlimited)")
+    groq_search_rpm: int = Field(default=10, ge=0, description="Groq requests/minute while searching (0 = unlimited)")
+    answer_cache_ttl: int = Field(default=86400, ge=0, description="Seconds to cache search answers")
     enable_rerank: bool = Field(default=True)
     embedding_batch_size: int = Field(default=8, ge=1, le=64)
     audio_chunk_seconds: int = Field(default=600, ge=60, description="Length of each audio chunk sent to Whisper")
 
     # --- Infrastructure ---
     qdrant_url: str = Field(default="http://localhost:6333")
-    collection_name: str = Field(default="video_moments_v2")
+    collection_name: str = Field(default="video_moments_v3")
     redis_url: str = Field(default="redis://localhost:6380/0")
     cors_origins: Annotated[list[str], NoDecode] = Field(default=["http://localhost:3000"])
 
@@ -92,6 +97,10 @@ class Settings(BaseSettings):
     @property
     def thumbnails_dir(self) -> Path:
         return self._dir("thumbnails")
+
+    def frames_dir(self, video_id: str) -> Path:
+        """Where a video's sampled frames are kept (created on first write)."""
+        return self._dir("frames") / video_id
 
     def missing_keys(self) -> list[str]:
         """Names of required API keys that are not set."""

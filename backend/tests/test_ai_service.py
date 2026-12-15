@@ -5,11 +5,11 @@ import json
 import httpx
 import pytest
 
-from src.ai_service import AIService, AIServiceError
+from src.ai_service import GROQ_QUOTA_MESSAGE, JINA_QUOTA_MESSAGE, AIService, AIServiceError, QuotaExceededError
 
 
-def make_service(settings, handler):
-    return AIService(settings=settings, client=httpx.Client(transport=httpx.MockTransport(handler)))
+def make_service(settings, handler, **kwargs):
+    return AIService(settings=settings, client=httpx.Client(transport=httpx.MockTransport(handler)), **kwargs)
 
 
 def test_embed_texts_batches_and_sets_task(settings):
@@ -98,3 +98,137 @@ def test_missing_key_gives_actionable_error(settings):
     settings.jina_api_key = ""
     with pytest.raises(AIServiceError, match="JINA_API_KEY"):
         make_service(settings, lambda r: httpx.Response(200)).embed_texts(["x"])
+
+
+GROQ_DAILY = {"error": {"message": "Rate limit reached for model x ... requests per day (RPD): Limit 1000 ..."}}
+GROQ_MINUTE = {"error": {"message": "Rate limit reached ... requests per minute (RPM): Limit 30 ..."}}
+
+
+def _chat_call(service):
+    return service._chat({"model": "m", "messages": []}, "groq_text")
+
+
+def test_groq_daily_limit_raises_quota_error_without_retry(settings):
+    attempts = []
+
+    def handler(request):
+        attempts.append(1)
+        return httpx.Response(429, json=GROQ_DAILY)
+
+    with pytest.raises(QuotaExceededError) as info:
+        _chat_call(make_service(settings, handler))
+    assert str(info.value) == "Groq daily limit reached, try again tomorrow or use another key"
+    assert str(info.value) == GROQ_QUOTA_MESSAGE
+    assert isinstance(info.value, AIServiceError)
+    assert len(attempts) == 1
+
+
+def test_groq_per_minute_429_still_retries(settings, monkeypatch):
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: None)
+    attempts = []
+
+    def handler(request):
+        attempts.append(1)
+        if len(attempts) < 3:
+            return httpx.Response(429, json=GROQ_MINUTE)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    body = _chat_call(make_service(settings, handler))
+    assert body["choices"][0]["message"]["content"] == "ok"
+    assert len(attempts) == 3
+
+
+def test_transcribe_daily_limit_raises_quota_error(settings, tmp_path):
+    audio = tmp_path / "a.mp3"
+    audio.write_bytes(b"ID3")
+    service = make_service(settings, lambda r: httpx.Response(429, json=GROQ_DAILY))
+    with pytest.raises(QuotaExceededError):
+        service.transcribe(str(audio))
+
+
+@pytest.mark.parametrize(
+    "status, body",
+    [(402, {"detail": "Payment required"}), (403, {"detail": "Insufficient Balance on this key"})],
+)
+def test_jina_quota_errors(settings, status, body):
+    attempts = []
+
+    def handler(request):
+        attempts.append(1)
+        return httpx.Response(status, json=body)
+
+    with pytest.raises(QuotaExceededError) as info:
+        make_service(settings, handler).embed_texts(["x"])
+    assert str(info.value) == "Jina free token balance used up, create a new free key at https://jina.ai"
+    assert str(info.value) == JINA_QUOTA_MESSAGE
+    assert len(attempts) == 1
+
+
+def test_jina_plain_403_is_not_quota(settings):
+    service = make_service(settings, lambda r: httpx.Response(403, json={"detail": "forbidden"}))
+    with pytest.raises(AIServiceError) as info:
+        service.embed_texts(["x"])
+    assert not isinstance(info.value, QuotaExceededError)
+
+
+def test_usage_counts_jina_tokens(settings):
+    def handler(request):
+        if request.url.path.endswith("/rerank"):
+            return httpx.Response(
+                200, json={"results": [{"index": 0, "relevance_score": 0.5}], "usage": {"total_tokens": 7}}
+            )
+        body = json.loads(request.content)
+        data = [{"index": i, "embedding": [0.0]} for i in range(len(body["input"]))]
+        return httpx.Response(200, json={"data": data, "usage": {"total_tokens": 10}})
+
+    service = make_service(settings, handler)
+    assert service.usage() == {
+        "groq_vision": 0,
+        "groq_text": 0,
+        "groq_whisper": 0,
+        "jina_embed_inputs": 0,
+        "jina_rerank": 0,
+        "jina_tokens": 0,
+    }
+    service.embed_texts([f"t{i}" for i in range(6)])  # batches of 4 and 2
+    service.rerank("q", ["a"])
+    usage = service.usage()
+    assert usage["jina_embed_inputs"] == 6
+    assert usage["jina_rerank"] == 1
+    assert usage["jina_tokens"] == 10 + 10 + 7
+    usage["jina_tokens"] = 0  # a copy: mutating it must not affect the service
+    assert service.usage()["jina_tokens"] == 27
+
+
+def test_groq_calls_go_through_rate_limiter(settings, tmp_path):
+    audio = tmp_path / "a.mp3"
+    audio.write_bytes(b"ID3")
+
+    def handler(request):
+        if "transcriptions" in request.url.path:
+            return httpx.Response(200, json={"segments": []})
+        return httpx.Response(200, json={"choices": []})
+
+    service = make_service(settings, handler, groq_rpm=5)
+    acquired = []
+    service._groq_limiter.acquire = lambda: acquired.append(1)
+    service.transcribe(str(audio))
+    _chat_call(service)
+    assert len(acquired) == 2
+    assert service.usage()["groq_whisper"] == 1
+    assert service.usage()["groq_text"] == 1
+
+
+def test_fast_retry_gives_up_quickly(settings, monkeypatch):
+    slept = []
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: slept.append(s))
+    attempts = []
+
+    def handler(request):
+        attempts.append(1)
+        return httpx.Response(503)
+
+    with pytest.raises(AIServiceError):
+        make_service(settings, handler, fast_retry=True).embed_texts(["x"])
+    assert len(attempts) == 2
+    assert sum(slept) <= 5
