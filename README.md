@@ -4,8 +4,9 @@ Ask for an event in your own CCTV or phone clip, for example *"when was the door
 
 VideoSearch AI finds events (what **happens** on screen) and speech (what is **said**). It cuts a video into short event windows, describes each one with a vision model, searches them with hybrid retrieval and a reranker, then has the vision model double-check the best candidates before it says "found". It runs on **free-tier APIs**: bring your own Groq and Jina keys and you can try it at no cost.
 
+<!-- Demo: add a screen recording at docs/demo.gif, then uncomment the next line.
 ![Demo](docs/demo.gif)
-<!-- Owner: drop your screen recording at docs/demo.gif (replace this placeholder). -->
+-->
 
 [![CI](https://github.com/sharan-raj-ai/VideoSearch-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/sharan-raj-ai/VideoSearch-AI/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -18,7 +19,7 @@ flowchart LR
         V[Video] --> F[FFmpeg: frames at 2 fps<br/>kept on disk]
         F --> C[Static or moving camera?<br/>numpy, local]
         C --> M[Event windows<br/>motion vs background, or shot cuts]
-        M --> D[Groq vision describes each window<br/>from 3 frames]
+        M --> D[Groq vision describes 4 windows per call<br/>3 frames each, one grid image]
         D --> E[Jina embeds the description<br/>and the peak frame]
         V --> A[FFmpeg: audio chunks]
         A --> W[Groq Whisper<br/>timestamped speech]
@@ -39,11 +40,11 @@ flowchart LR
 **Design choices**
 
 - **Event windows, not one frame per second.** Frames are sampled at 2 fps and kept on disk. A local numpy step decides whether the camera is static or moving. For a static (CCTV) camera, each frame is compared with a running background after blurring, so IR sensor noise doesn't count as activity. Windows are at most 8 s. For moving (phone) video it splits at shot cuts into windows of at most 6 s. Quiet stretches still get a periodic "context" window, so "what does the room look like" has something to match. This step costs no API calls.
-- **Describe, then embed twice.** The vision model sees 3 frames per window (first, peak activity, last) and writes a sentence or two about what happens. Jina embeds that description and the peak frame, so a window is findable by meaning, by look and by exact words.
+- **Describe, then embed twice.** The vision model sees 3 frames per window (first, peak activity, last) and writes a sentence or two about what happens. To fit the free tier, up to 4 windows go into one grid image per call, one row per window. Jina embeds that description and the peak frame, so a window is findable by meaning, by look and by exact words.
 - **Query rewriting.** A small Groq text model turns "when did the intruder break in" into a few visual paraphrases ("a person forcing open a door"). If it fails, the original question is used alone.
 - **Hybrid retrieval.** Each query runs text-vector, image-vector and BM25 search, and Qdrant fuses them with Reciprocal Rank Fusion. The lists from the paraphrases are fused the same way. Then a Jina cross-encoder reranks the candidates.
 - **Double-check before saying "found".** Retrieval alone always returns something. One Groq vision call looks at contact sheets (frames in a grid, each stamped with its timestamp) of the top 3 events and says whether each one really matches and at which second. Confirmed results come first and are marked **Confirmed**. If nothing is confirmed the answer is "Not found in this video", with the rejected candidates tucked under "possible". If the double-check is off or fails, results are `unverified` and `found` falls back to a reranker score threshold. Speech results are not visually checked.
-- **Cost control.** One Groq call per window at indexing and one vision call per question. Windows are capped per video, and answers are cached in Redis once indexing is complete, so asking the same question again costs no API calls. Groq calls go through a simple rate limiter.
+- **Cost control.** One Groq vision call per 4 windows at indexing and one per question (the candidates are stacked into one image). Windows are capped per video, and answers are cached in Redis once indexing is complete, so asking the same question again costs no API calls. Groq calls go through a simple rate limiter.
 - **Everything is configurable.** Every model ID and threshold is an environment variable. Each AI step except embedding degrades gracefully: no description, original query only, or `unverified`.
 
 ## Quick start
@@ -130,7 +131,7 @@ The script prints the table below as Markdown. A hit counts if its timestamp fal
 
 ```bash
 cd backend
-uv run pytest -q   # 206 tests: event windows, retrieval and fusion, verification, API, provider clients, full FFmpeg pipeline
+uv run pytest -q   # 232 tests: event windows, retrieval and fusion, verification, API, provider clients, full FFmpeg pipeline
 uv run ruff check . && uv run ruff format --check .
 
 cd ../frontend
