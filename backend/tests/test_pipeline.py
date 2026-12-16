@@ -404,3 +404,23 @@ def test_process_video_cleans_up_when_deleted_then_unrelated_failure(monkeypatch
     assert db.count(vid) == 0
     assert not thumb.exists()
     assert jq.get_job_status(vid) is None
+
+
+def test_worker_describes_six_windows_in_two_calls(monkeypatch, tmp_path, settings, db, ai):
+    from src import worker
+    from src.activity import Window
+
+    windows = [Window(start=i * 4.0, end=i * 4.0 + 2.0, peak=i * 4.0 + 1.0, activity=1.0) for i in range(6)]
+    monkeypatch.setattr(worker, "find_windows", lambda frames, duration, s: ("static", windows, duration))
+    settings.describe_batch_size = 4
+    sizes = []
+    original = ai.describe_windows
+
+    def spy(windows_frames):
+        sizes.append(len(windows_frames))
+        return original(windows_frames)
+
+    ai.describe_windows = spy
+    stats = _index(_event_clip(tmp_path), settings, db, ai)
+    assert sizes == [4, 2]
+    assert stats["events_described"] == 6

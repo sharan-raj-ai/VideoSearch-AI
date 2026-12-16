@@ -20,7 +20,7 @@ from loguru import logger
 from tenacity import Retrying, retry_if_exception, stop_after_attempt, stop_after_delay, wait_exponential
 
 from .config import Settings, get_settings
-from .contact_sheet import format_label
+from .contact_sheet import make_batch_grid, stack_sheets
 from .ratelimit import LimiterBusy, RateLimiter
 
 JINA_EMBED_URL = "https://api.jina.ai/v1/embeddings"
@@ -83,8 +83,30 @@ def _is_retryable(exc: BaseException) -> bool:
     return False
 
 
+MAX_RETRY_AFTER = 65.0
+
+
+def _retry_after_wait(fallback):
+    """A tenacity wait: honour a numeric `retry-after` on a 429 (plus 1 s, capped), else use `fallback`."""
+
+    def wait(retry_state) -> float:
+        outcome = getattr(retry_state, "outcome", None)
+        exc = outcome.exception() if outcome is not None else None
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+            raw = exc.response.headers.get("retry-after")
+            try:
+                seconds = float(raw) if raw is not None else None
+            except ValueError:
+                seconds = None
+            if seconds is not None and seconds >= 0:
+                return min(seconds + 1.0, MAX_RETRY_AFTER)
+        return fallback(retry_state)
+
+    return wait
+
+
 def _make_retrying(fast: bool) -> Retrying:
-    """Background jobs retry patiently (5 attempts, up to 60 s waits); the API gives up in under 5 s."""
+    """Background jobs retry patiently (8 attempts, honouring retry-after); the API gives up in under 5 s."""
     if fast:
         return Retrying(
             retry=retry_if_exception(_is_retryable),
@@ -94,8 +116,8 @@ def _make_retrying(fast: bool) -> Retrying:
         )
     return Retrying(
         retry=retry_if_exception(_is_retryable),
-        stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=2, min=2, max=60),
+        stop=stop_after_attempt(8),
+        wait=_retry_after_wait(wait_exponential(multiplier=2, min=2, max=60)),
         reraise=True,
     )
 
@@ -109,6 +131,16 @@ DESCRIBE_PROMPT = (
     "Do not guess beyond what is visible. Answer with the description only."
 )
 
+BATCH_DESCRIBE_PROMPT = (
+    "The image is a grid. Each row shows one event: up to 3 consecutive frames from a video clip, in time "
+    "order from left to right, each labelled with its time in seconds. Row N shows event N. For each row "
+    "describe what happens in one or two plain sentences: who or what is visible, what they do, and any "
+    "change such as a door opening, an object being moved, a person entering or leaving. Mention visible text. "
+    "If someone touches, covers, moves or grabs the camera itself, or the view is blocked, shaken "
+    "or goes dark, say so explicitly. Do not guess beyond what is visible. There are {count} rows. "
+    'Answer only with JSON: {{"events": [{{"row": 1, "description": "..."}}, ...]}}.'
+)
+
 REWRITE_PROMPT = (
     "A user searches their own video footage for an event. Rewrite the search query as 2 or 3 short "
     "visual paraphrases that describe what a camera would literally show (people, objects, actions), "
@@ -117,8 +149,9 @@ REWRITE_PROMPT = (
 )
 
 VERIFY_PROMPT = (
-    "You check whether video footage shows an event. Each image is a contact sheet for one candidate "
-    "time window. Candidates are numbered 1..n in image order. Each frame is labelled with its time in "
+    "You check whether video footage shows an event. The image stacks one contact sheet per candidate "
+    'time window from top to bottom; each sheet is stamped "Candidate N". Candidates are numbered 1..n in '
+    "that order. Each frame is labelled with its time in "
     "seconds since the start of the video (for example 65.5s). Question: {question}\n\n"
     "For each candidate decide whether the event happens in its frames. Set match to true only when the "
     "event itself is clearly visible in the frames; a similar scene without the event is false, and do "
@@ -129,6 +162,34 @@ VERIFY_PROMPT = (
 )
 
 USAGE_KEYS = ("groq_vision", "groq_text", "groq_whisper", "jina_embed_inputs", "jina_rerank", "jina_tokens")
+
+
+def _parse_events(raw: str, count: int) -> dict[int, str]:
+    """Map 0-based row index -> description from the batch reply; unusable or empty rows are left out."""
+    text = strip_reasoning(raw).strip()
+    data = None
+    for candidate in (text, text[text.find("{") : text.rfind("}") + 1] if "{" in text else ""):
+        try:
+            data = json.loads(candidate)
+            break
+        except ValueError:
+            continue
+    items = data.get("events") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return {}
+    found: dict[int, str] = {}
+    for position, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        row = item.get("row", position + 1)
+        try:
+            index = int(row) - 1
+        except (TypeError, ValueError):
+            continue
+        description = item.get("description")
+        if 0 <= index < count and isinstance(description, str) and description.strip():
+            found.setdefault(index, description.strip())
+    return found
 
 
 class AIProvider(Protocol):
@@ -143,6 +204,8 @@ class AIProvider(Protocol):
     def transcribe(self, audio_path: str) -> list[dict]: ...
 
     def describe_window(self, frames: list[tuple[float, str]]) -> str: ...
+
+    def describe_windows(self, windows_frames: list[list[tuple[float, str]]]) -> list[str | None]: ...
 
     def rewrite_query(self, query: str) -> list[str]: ...
 
@@ -340,7 +403,11 @@ class AIService:
 
     @staticmethod
     def _image_part(path: str) -> dict:
-        encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+        return AIService._image_part_bytes(Path(path).read_bytes())
+
+    @staticmethod
+    def _image_part_bytes(data: bytes) -> dict:
+        encoded = base64.b64encode(data).decode("ascii")
         return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
 
     def _chat_content(self, payload: dict, counter: str) -> str:
@@ -372,22 +439,51 @@ class AIService:
 
     def describe_window(self, frames: list[tuple[float, str]]) -> str:
         """Describe an event window from up to 3 `(time, image_path)` frames."""
-        chosen = frames[:3]
-        if not chosen:
+        if not frames[:3]:
             raise AIServiceError("No frames to describe")
-        labels = ", ".join(f"Image {i + 1} at {format_label(t)}" for i, (t, _) in enumerate(chosen))
-        parts: list[dict] = [{"type": "text", "text": f"{DESCRIBE_PROMPT}\n\n{labels}."}]
-        parts.extend(self._image_part(path) for _, path in chosen)
-        payload = {
-            "model": self.settings.groq_vision_model,
-            "messages": [{"role": "user", "content": parts}],
-            "temperature": 0,
-            **self._chat_extras(400, vision=True),
-        }
-        text = self._chat_content_retry(payload, "groq_vision", 1200).strip()
+        text = self.describe_windows([frames])[0]
         if not text:
             raise AIServiceError("Groq vision returned an empty description")
         return text
+
+    def describe_windows(self, windows_frames: list[list[tuple[float, str]]]) -> list[str | None]:
+        """Describe several windows in ONE vision call over ONE image (a row of up to 3 frames per window).
+
+        A window with no frames, or whose row the model skipped or left empty, gets None. If the call
+        fails with an AIServiceError every entry is None; QuotaExceededError propagates.
+        """
+        count = len(windows_frames)
+        results: list[str | None] = [None] * count
+        rows = [frames[:3] for frames in windows_frames]
+        sent = [i for i, row in enumerate(rows) if row]
+        if not sent:
+            return results
+        try:
+            grid = make_batch_grid([rows[i] for i in sent])
+        except (OSError, ValueError) as exc:
+            logger.warning("Could not build the describe grid: {}", exc)
+            return results
+        parts: list[dict] = [
+            {"type": "text", "text": BATCH_DESCRIBE_PROMPT.format(count=len(sent))},
+            self._image_part_bytes(grid),
+        ]
+        payload = {
+            "model": self.settings.groq_vision_model,
+            "messages": [{"role": "user", "content": parts}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+            **self._chat_extras(400 * len(sent), vision=True),
+        }
+        try:
+            raw = self._chat_content_retry(payload, "groq_vision", min(1200 * len(sent), 4000))
+        except QuotaExceededError:
+            raise
+        except AIServiceError as exc:
+            logger.warning("Batch describe failed for {} windows: {}", len(sent), exc)
+            return results
+        for row, text in _parse_events(raw, len(sent)).items():
+            results[sent[row]] = text
+        return results
 
     def rewrite_query(self, query: str) -> list[str]:
         """2-3 visual paraphrases of the query; `[]` if the model fails (quota errors propagate)."""
@@ -420,8 +516,14 @@ class AIService:
 
     def verify(self, question: str, sheets: list[str]) -> str:
         """One vision call over all contact sheets; returns the raw reply for the caller to parse."""
-        parts: list[dict] = [{"type": "text", "text": VERIFY_PROMPT.format(question=question)}]
-        parts.extend(self._image_part(path) for path in sheets)
+        try:
+            stacked = stack_sheets(list(sheets))
+        except (OSError, ValueError) as exc:
+            raise AIServiceError(f"Could not combine the contact sheets: {exc}") from exc
+        parts: list[dict] = [
+            {"type": "text", "text": VERIFY_PROMPT.format(question=question)},
+            self._image_part_bytes(stacked),
+        ]
         payload = {
             "model": self.settings.groq_vision_model,
             "messages": [{"role": "user", "content": parts}],

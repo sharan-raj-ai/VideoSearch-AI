@@ -14,7 +14,7 @@ os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="videosearch-test-"))
 os.environ.setdefault("GROQ_API_KEY", "")
 os.environ.setdefault("JINA_API_KEY", "")
 
-from src.ai_service import AIServiceError  # noqa: E402
+from src.ai_service import AIServiceError, QuotaExceededError  # noqa: E402
 from src.config import Settings  # noqa: E402
 from src.vector_db import VectorDB  # noqa: E402
 
@@ -53,7 +53,7 @@ class FakeAI:
         self.descriptions: dict[float, str] = {}
         self.rewrites: dict[str, list[str]] = {}
         self.verify_reply: str | Exception = '{"verdicts": []}'
-        self.calls.update({"describe_window": 0, "rewrite_query": 0, "verify": 0})
+        self.calls.update({"describe_window": 0, "describe_windows": 0, "rewrite_query": 0, "verify": 0})
 
     def usage(self) -> dict[str, int]:
         return dict(self.calls)
@@ -79,6 +79,18 @@ class FakeAI:
         self.calls["describe_window"] += 1
         peak = frames[len(frames) // 2][0]
         return self.descriptions.get(peak, f"a test event at {peak:.1f}s")
+
+    def describe_windows(self, windows_frames: list[list[tuple[float, str]]]) -> list[str | None]:
+        self.calls["describe_windows"] += 1
+        out: list[str | None] = []
+        for frames in windows_frames:
+            try:
+                out.append(self.describe_window(frames))
+            except QuotaExceededError:
+                raise
+            except AIServiceError:
+                out.append(None)
+        return out
 
     def rewrite_query(self, query: str) -> list[str]:
         self.calls["rewrite_query"] += 1

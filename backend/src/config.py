@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     answer_cache_ttl: int = Field(default=86400, ge=0, description="Seconds to cache search answers")
     enable_rerank: bool = Field(default=True)
     embedding_batch_size: int = Field(default=8, ge=1, le=64)
+    describe_batch_size: int = Field(default=4, ge=1, le=8, description="Event windows described per vision call")
     audio_chunk_seconds: int = Field(default=600, ge=60, description="Length of each audio chunk sent to Whisper")
 
     # --- Infrastructure ---

@@ -83,22 +83,31 @@ def index_video(
         batch = settings.embedding_batch_size
         for first in range(0, total, batch):
             chunk = windows[first : first + batch]
-            descriptions: list[str | None] = []
             peaks: list[tuple[float, str]] = []
-            for offset, window in enumerate(chunk):
+            picks: list[list[tuple[float, str]]] = []
+            for window in chunk:
                 picked, peak_frame = _window_frames(
                     window, frames_between(frames_dir, window.start, window.end, settings.analysis_fps), frames
                 )
                 peaks.append(peak_frame)
+                picks.append(picked)
+            descriptions: list[str | None] = []
+            group = settings.describe_batch_size
+            for g in range(0, len(chunk), group):
                 try:
-                    descriptions.append(ai.describe_window(picked) or None)
+                    texts = ai.describe_windows(picks[g : g + group])
                 except QuotaExceededError:
                     raise
                 except AIServiceError as exc:
-                    logger.warning("Could not describe window {:.1f}-{:.1f}s: {}", window.start, window.end, exc)
-                    descriptions.append(None)
-                done = first + offset + 1
-                progress(0.15 + 0.60 * done / total, f"describing events {done}/{total}")
+                    logger.warning("Could not describe a batch of {} windows: {}", len(picks[g : g + group]), exc)
+                    texts = [None] * len(picks[g : g + group])
+                for offset, text in enumerate(texts):
+                    window = chunk[g + offset]
+                    if not text:
+                        logger.warning("No description for window {:.1f}-{:.1f}s", window.start, window.end)
+                    descriptions.append(text or None)
+                    done = first + g + offset + 1
+                    progress(0.15 + 0.60 * done / total, f"describing events {done}/{total}")
 
             described = [i for i, d in enumerate(descriptions) if d]
             events_described += sum(1 for i in described if not chunk[i].context)

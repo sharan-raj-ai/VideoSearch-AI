@@ -294,6 +294,14 @@ def _chat_reply(content):
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
+def _sheet_file(tmp_path, name, size=(1280, 360)):
+    from PIL import Image
+
+    p = tmp_path / name
+    Image.new("RGB", size, (30, 30, 30)).save(p)
+    return str(p)
+
+
 def _frame_files(tmp_path, n):
     from PIL import Image
 
@@ -305,25 +313,71 @@ def _frame_files(tmp_path, n):
     return paths
 
 
-def test_describe_window_sends_three_images(settings, tmp_path):
+def _rows_reply(*texts):
+    events = [{"row": i + 1, "description": t} for i, t in enumerate(texts)]
+    return _chat_reply(json.dumps({"events": events}))
+
+
+def test_describe_window_sends_one_grid_image(settings, tmp_path):
     seen = {}
 
     def handler(request):
         seen.update(json.loads(request.content))
-        return _chat_reply("  A person opens the door.  \n")
+        return _rows_reply("  A person opens the door.  ")
 
     service = make_service(settings, handler)
     text = service.describe_window(_frame_files(tmp_path, 3))
     assert text == "A person opens the door."
     assert seen["model"] == settings.groq_vision_model
+    assert seen["response_format"] == {"type": "json_object"}
     parts = seen["messages"][0]["content"]
-    assert parts[0]["type"] == "text"
-    assert "Image 1 at 12.0s" in parts[0]["text"]
-    assert "Image 3 at 14.0s" in parts[0]["text"]
     images = [p for p in parts if p["type"] == "image_url"]
-    assert len(images) == 3
+    assert len(images) == 1
     assert images[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
     assert service.usage()["groq_vision"] == 1
+
+
+def test_describe_windows_one_call_one_image_maps_rows(settings, tmp_path):
+    import base64
+    import io
+
+    from PIL import Image
+
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return _rows_reply("one", "two", "three", "four")
+
+    windows = [_frame_files(tmp_path, 3) for _ in range(4)]
+    result = make_service(settings, handler).describe_windows(windows)
+    assert result == ["one", "two", "three", "four"]
+    assert len(calls) == 1
+    images = [p for p in calls[0]["messages"][0]["content"] if p["type"] == "image_url"]
+    assert len(images) == 1
+    data = base64.b64decode(images[0]["image_url"]["url"].split(",", 1)[1])
+    assert Image.open(io.BytesIO(data)).width == 960
+
+
+def test_describe_windows_missing_or_empty_row_is_none(settings, tmp_path):
+    reply = _chat_reply(json.dumps({"events": [{"row": 1, "description": "a"}, {"row": 3, "description": "  "}]}))
+    windows = [_frame_files(tmp_path, 2) for _ in range(3)]
+    assert make_service(settings, lambda r: reply).describe_windows(windows) == ["a", None, None]
+
+
+def test_describe_windows_failure_gives_all_none_and_quota_propagates(settings, tmp_path, monkeypatch):
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: None)
+    windows = [_frame_files(tmp_path, 1) for _ in range(2)]
+    assert make_service(settings, lambda r: httpx.Response(500)).describe_windows(windows) == [None, None]
+    with pytest.raises(QuotaExceededError):
+        make_service(settings, lambda r: httpx.Response(429, json=GROQ_DAILY)).describe_windows(windows)
+
+
+def test_describe_windows_retries_with_scaled_budget(settings, tmp_path):
+    seen = []
+    service = make_service(settings, _scripted([_chat_reply(""), _rows_reply("x")], seen))
+    assert service.describe_windows([_frame_files(tmp_path, 1)] * 4) == ["x", None, None, None]
+    assert [p["max_tokens"] for p in seen] == [1600, 4000]
 
 
 def test_describe_window_empty_raises(settings, tmp_path):
@@ -374,14 +428,10 @@ def test_rewrite_query_propagates_quota(settings):
         make_service(settings, handler).rewrite_query("q")
 
 
-def test_verify_sends_all_sheets_and_json_mode(settings, tmp_path):
+def test_verify_sends_one_stacked_image_and_json_mode(settings, tmp_path):
     from src.ai_service import VERIFY_PROMPT
 
-    sheets = []
-    for i in range(2):
-        p = tmp_path / f"s{i}.jpg"
-        p.write_bytes(b"\xff\xd8sheet")
-        sheets.append(str(p))
+    sheets = [_sheet_file(tmp_path, f"s{i}.jpg") for i in range(2)]
     seen = {}
 
     def handler(request):
@@ -392,18 +442,17 @@ def test_verify_sends_all_sheets_and_json_mode(settings, tmp_path):
     assert raw == '{"verdicts": []}'
     assert seen["response_format"] == {"type": "json_object"}
     parts = seen["messages"][0]["content"]
-    assert len([p for p in parts if p["type"] == "image_url"]) == 2
+    assert len([p for p in parts if p["type"] == "image_url"]) == 1
     assert "when was the door opened" in parts[0]["text"]
     assert VERIFY_PROMPT.split("{question}")[0] in parts[0]["text"]
 
 
 def test_verify_propagates_errors(settings, tmp_path, monkeypatch):
     monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: None)
-    p = tmp_path / "s.jpg"
-    p.write_bytes(b"x")
+    p = _sheet_file(tmp_path, "s.jpg")
     service = make_service(settings, lambda r: httpx.Response(500, text="boom"))
     with pytest.raises(AIServiceError):
-        service.verify("q", [str(p)])
+        service.verify("q", [p])
 
 
 def test_verify_prompt_contract():
@@ -432,14 +481,12 @@ def _collect_payloads(settings, tmp_path):
         content = seen[-1]["messages"][0]["content"]
         if isinstance(content, str) and "queries" in content:
             return _chat_reply('{"queries": ["a"]}')
-        return _chat_reply("A person opens the door.")
+        return _rows_reply("A person opens the door.")
 
     service = make_service(settings, handler)
     service.describe_window(_frame_files(tmp_path, 1))
     service.rewrite_query("door")
-    sheet = tmp_path / "s.jpg"
-    sheet.write_bytes(b"\xff\xd8sheet")
-    service.verify("door", [str(sheet)])
+    service.verify("door", [_sheet_file(tmp_path, "s.jpg")])
     return seen
 
 
@@ -462,10 +509,9 @@ def test_none_reasoning_format_omits_the_field(settings, tmp_path, value):
 
 
 def test_think_blocks_are_stripped_before_parsing(settings, tmp_path):
-    sheet = tmp_path / "s.jpg"
-    sheet.write_bytes(b"\xff\xd8sheet")
+    sheet = _sheet_file(tmp_path, "s.jpg")
     raw = make_service(settings, lambda r: _chat_reply('<think>blah\nmore</think>{"verdicts": []}')).verify(
-        "q", [str(sheet)]
+        "q", [sheet]
     )
     assert json.loads(raw) == {"verdicts": []}
     rewrites = make_service(settings, lambda r: _chat_reply('<think>x</think>{"queries": ["a person at the door"]}'))
@@ -473,7 +519,10 @@ def test_think_blocks_are_stripped_before_parsing(settings, tmp_path):
 
 
 def test_describe_stores_only_the_sentence_after_think(settings, tmp_path):
-    service = make_service(settings, lambda r: _chat_reply("<think>x</think>A person opens the door."))
+    service = make_service(
+        settings,
+        lambda r: _chat_reply('<think>x</think>{"events": [{"row": 1, "description": "A person opens the door."}]}'),
+    )
     assert service.describe_window(_frame_files(tmp_path, 1)) == "A person opens the door."
     unterminated = make_service(settings, lambda r: _chat_reply("<think>endless reasoning"))
     with pytest.raises(AIServiceError):
@@ -506,7 +555,7 @@ def _scripted(replies, seen):
 
 def test_empty_describe_reply_retries_with_bigger_budget(settings, tmp_path):
     seen = []
-    service = make_service(settings, _scripted([_chat_reply(""), _chat_reply("A person waves.")], seen))
+    service = make_service(settings, _scripted([_chat_reply(""), _rows_reply("A person waves.")], seen))
     assert service.describe_window(_frame_files(tmp_path, 1)) == "A person waves."
     assert [p["max_tokens"] for p in seen] == [400, 1200]
 
@@ -522,15 +571,49 @@ def test_two_empty_describe_replies_still_raise(settings, tmp_path):
 def test_finish_reason_length_triggers_describe_retry(settings, tmp_path):
     seen = []
     truncated = httpx.Response(200, json={"choices": [{"message": {"content": "A per"}, "finish_reason": "length"}]})
-    service = make_service(settings, _scripted([truncated, _chat_reply("A person waves.")], seen))
+    service = make_service(settings, _scripted([truncated, _rows_reply("A person waves.")], seen))
     assert service.describe_window(_frame_files(tmp_path, 1)) == "A person waves."
     assert [p["max_tokens"] for p in seen] == [400, 1200]
 
 
 def test_verify_retries_once_on_empty_reply(settings, tmp_path):
     seen = []
-    sheet = tmp_path / "s.jpg"
-    sheet.write_bytes(b"\xff\xd8sheet")
+    sheet = _sheet_file(tmp_path, "s.jpg")
     service = make_service(settings, _scripted([_chat_reply(""), _chat_reply('{"verdicts": []}')], seen))
-    assert service.verify("door", [str(sheet)]) == '{"verdicts": []}'
+    assert service.verify("door", [sheet]) == '{"verdicts": []}'
     assert [p["max_tokens"] for p in seen] == [800, 1600]
+
+
+def test_retry_after_header_sets_wait(settings):
+    from types import SimpleNamespace
+
+    from tenacity import wait_exponential
+
+    from src.ai_service import _retry_after_wait
+
+    wait = _retry_after_wait(wait_exponential(multiplier=2, min=2, max=60))
+
+    def state(status, headers, attempt=1):
+        response = httpx.Response(status, headers=headers, request=httpx.Request("POST", "http://x"))
+        exc = httpx.HTTPStatusError("e", request=response.request, response=response)
+        return SimpleNamespace(outcome=SimpleNamespace(exception=lambda: exc), attempt_number=attempt)
+
+    assert wait(state(429, {"retry-after": "3"})) == 4
+    assert wait(state(429, {"retry-after": "500"})) == 65
+    assert wait(state(429, {"retry-after": "soon"}, attempt=2)) == 4  # exponential fallback
+    assert wait(state(503, {"retry-after": "3"}, attempt=1)) == 2
+
+
+def test_normal_retry_allows_eight_attempts_and_waits_retry_after(settings, monkeypatch):
+    slept = []
+    monkeypatch.setattr("tenacity.nap.time.sleep", lambda s: slept.append(s))
+    attempts = []
+
+    def handler(request):
+        attempts.append(1)
+        return httpx.Response(429, json=GROQ_MINUTE, headers={"retry-after": "3"})
+
+    with pytest.raises(httpx.HTTPStatusError):
+        _chat_call(make_service(settings, handler))
+    assert len(attempts) == 8
+    assert slept == [4.0] * 7

@@ -73,3 +73,63 @@ def make_contact_sheet(frames: list[tuple[float, str]], dest: Path, max_frames: 
         quality -= 10
     dest.write_bytes(buffer.getvalue())
     return dest
+
+
+MAX_GRID_WIDTH = 960
+
+
+def _jpeg_bytes(image: Image.Image) -> bytes:
+    quality = JPEG_QUALITY
+    while True:
+        buffer = io.BytesIO()
+        image.save(buffer, "JPEG", quality=quality)
+        if buffer.tell() <= MAX_BYTES or quality <= MIN_QUALITY:
+            return buffer.getvalue()
+        quality -= 10
+
+
+def make_batch_grid(rows: list[list[tuple[float, str]]], columns: int = 3) -> bytes:
+    """One JPEG with a row per window: up to `columns` frames side by side, each stamped with its time."""
+    if not rows or not any(rows):
+        raise ValueError("Cannot make a grid without frames")
+    font = _font()
+    built: list[list[Image.Image]] = []
+    for frames in rows:
+        cells: list[Image.Image] = []
+        for t, path in frames[:columns]:
+            with Image.open(path) as src:
+                image = src.convert("RGB")
+            height = max(1, round(CELL_WIDTH * image.height / image.width))
+            cell = image.resize((CELL_WIDTH, height), Image.LANCZOS)
+            _stamp(cell, format_label(t), font)
+            cells.append(cell)
+        built.append(cells)
+    row_heights = [max((c.height for c in cells), default=CELL_WIDTH * 9 // 16) for cells in built]
+    grid = Image.new("RGB", (columns * CELL_WIDTH, sum(row_heights)), (0, 0, 0))
+    y = 0
+    for cells, height in zip(built, row_heights):
+        for i, cell in enumerate(cells):
+            grid.paste(cell, (i * CELL_WIDTH, y))
+        y += height
+    return _jpeg_bytes(grid)
+
+
+def stack_sheets(paths: list[str], max_width: int = MAX_GRID_WIDTH) -> bytes:
+    """Stack contact sheets vertically in one JPEG, each stamped "Candidate N" and at most `max_width` wide."""
+    if not paths:
+        raise ValueError("Cannot stack zero sheets")
+    font = _font()
+    parts: list[Image.Image] = []
+    for n, path in enumerate(paths, start=1):
+        with Image.open(path) as src:
+            image = src.convert("RGB")
+        if image.width > max_width:
+            image = image.resize((max_width, max(1, round(image.height * max_width / image.width))), Image.LANCZOS)
+        _stamp(image, f"Candidate {n}", font)
+        parts.append(image)
+    stacked = Image.new("RGB", (max(i.width for i in parts), sum(i.height for i in parts)), (0, 0, 0))
+    y = 0
+    for image in parts:
+        stacked.paste(image, (0, y))
+        y += image.height
+    return _jpeg_bytes(stacked)
