@@ -1,3 +1,5 @@
+import json
+
 import httpx
 
 from src import doctor
@@ -16,12 +18,17 @@ MODELS = {
 }
 
 
-def _client(vision=None) -> httpx.Client:
+def _client(vision=None, text=None) -> httpx.Client:
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url.endswith("/models"):
             return httpx.Response(200, json=MODELS)
         if url.endswith("/chat/completions"):
+            body = json.loads(request.content)
+            if body["model"] == "txt-model" and text is not None:
+                return text(request)
+            if body["model"] == "txt-model":
+                return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
             if vision is not None:
                 return vision(request)
             return httpx.Response(
@@ -38,7 +45,7 @@ def _client(vision=None) -> httpx.Client:
 
 def test_all_ok():
     results = doctor.check_models(_settings(), _client())
-    assert len(results) == 5
+    assert len(results) == 6
     assert all(r.ok for r in results), results
 
 
@@ -46,8 +53,6 @@ def test_vision_request_has_three_images_and_json_mode():
     seen = {}
 
     def vision(request):
-        import json
-
         seen.update(json.loads(request.content))
         return httpx.Response(200, json={"choices": [{"message": {"content": '{"colors": []}'}}]})
 
@@ -114,3 +119,44 @@ def test_main_exit_codes(monkeypatch, capsys):
     monkeypatch.setattr(doctor, "get_settings", lambda: _settings())
     assert doctor.main(["--list-models"]) == 0
     assert capsys.readouterr().out.split() == ["txt-model", "vision-x"]
+
+
+def _text_result(text):
+    results = doctor.check_models(_settings(), _client(text=text))
+    return next(r for r in results if r.name == doctor.TEXT_CALL_NAME)
+
+
+def test_text_call_check_passes_and_sends_no_reasoning_format():
+    seen = {}
+
+    def text(request):
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '<think>x</think>{"ok": true}'}}]})
+
+    assert _text_result(text).ok
+    assert "reasoning_format" not in seen
+    assert seen["max_tokens"] == 400 and seen["model"] == "txt-model"
+
+
+def test_text_call_check_reports_http_error():
+    r = _text_result(lambda req: httpx.Response(400, json={"error": {"message": "reasoning_format unsupported"}}))
+    assert not r.ok and "reasoning_format unsupported" in r.detail and "HTTP 400" in r.detail
+
+
+def test_text_call_check_fails_on_empty_or_length():
+    empty = httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]})
+    assert "empty" in _text_result(lambda req: empty).detail
+    cut = httpx.Response(200, json={"choices": [{"message": {"content": '{"a'}, "finish_reason": "length"}]})
+    r = _text_result(lambda req: cut)
+    assert not r.ok and "cut off" in r.detail
+
+
+def test_vision_check_omits_reasoning_format_when_none():
+    seen = {}
+
+    def vision(request):
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"colors": []}'}}]})
+
+    doctor.check_models(_settings(groq_reasoning_format="none"), _client(vision))
+    assert "reasoning_format" not in seen

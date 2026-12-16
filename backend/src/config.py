@@ -28,7 +28,11 @@ class Settings(BaseSettings):
     groq_vision_model: str = Field(default="qwen/qwen3.8-27b", description="Groq vision model (multi-image + JSON)")
     groq_text_model: str = Field(default="openai/gpt-oss-20b", description="Groq text model for query rewriting")
     groq_reasoning_format: str = Field(
-        default="hidden", description="Sent as reasoning_format on chat calls so models keep reasoning out of replies"
+        default="hidden",
+        description=(
+            "Sent as reasoning_format on the vision-model calls so reasoning stays out of replies. "
+            "Set to 'none' to not send it (an empty value falls back to the default)"
+        ),
     )
 
     # --- Pipeline behaviour ---
@@ -85,6 +89,12 @@ class Settings(BaseSettings):
         return value
 
     # --- Paths ---
+    @property
+    def reasoning_format_value(self) -> str | None:
+        """The reasoning_format to send on vision calls, or None when set to 'none'."""
+        value = self.groq_reasoning_format.strip()
+        return None if not value or value.lower() == "none" else value
+
     def _dir(self, name: str) -> Path:
         path = self.data_dir / name
         path.mkdir(parents=True, exist_ok=True)

@@ -41,7 +41,7 @@ class Hit:
     verification: Verification
     explanation: str | None
     score: float  # relative relevance in [0, 1]; the best hit is 1.0
-    supports_found: bool = True  # may be listed as a match when `found` is true
+    supports_found: bool = False  # may be listed as a match when `found` is true
 
 
 @dataclass

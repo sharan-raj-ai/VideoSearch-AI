@@ -595,3 +595,13 @@ def test_search_logs_usage_delta_without_query_text(scene, ai, settings):
     line = next(m for m in messages if "Search spend" in m)
     assert "'verify': 1" in line and "query_chars=17" in line
     assert "hidden" not in line
+
+
+def test_supports_found_defaults_to_false():
+    from dataclasses import fields
+
+    from src.models import SearchResult
+    from src.search import Hit
+
+    assert next(f for f in fields(Hit) if f.name == "supports_found").default is False
+    assert SearchResult.model_fields["supports_found"].default is False

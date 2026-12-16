@@ -424,7 +424,7 @@ def test_verify_prompt_contract():
         assert needle in VERIFY_PROMPT
 
 
-def test_chat_payloads_hide_reasoning_and_cap_tokens(settings, tmp_path):
+def _collect_payloads(settings, tmp_path):
     seen = []
 
     def handler(request):
@@ -440,21 +440,25 @@ def test_chat_payloads_hide_reasoning_and_cap_tokens(settings, tmp_path):
     sheet = tmp_path / "s.jpg"
     sheet.write_bytes(b"\xff\xd8sheet")
     service.verify("door", [str(sheet)])
-    describe, rewrite, verify = seen
-    assert [p["max_tokens"] for p in (describe, rewrite, verify)] == [200, 200, 400]
-    assert all(p["reasoning_format"] == "hidden" for p in seen)
+    return seen
 
 
-def test_empty_reasoning_format_omits_the_field(settings, tmp_path):
-    seen = {}
+def test_reasoning_format_only_on_vision_calls(settings, tmp_path):
+    describe, rewrite, verify = _collect_payloads(settings, tmp_path)
+    assert "reasoning_format" not in rewrite
+    assert describe["reasoning_format"] == "hidden"
+    assert verify["reasoning_format"] == "hidden"
 
-    def handler(request):
-        seen.update(json.loads(request.content))
-        return _chat_reply("A person.")
 
-    s = settings.model_copy(update={"groq_reasoning_format": ""})
-    make_service(s, handler).describe_window(_frame_files(tmp_path, 1))
-    assert "reasoning_format" not in seen
+def test_chat_payload_token_caps(settings, tmp_path):
+    seen = _collect_payloads(settings, tmp_path)
+    assert [p["max_tokens"] for p in seen] == [400, 400, 800]
+
+
+@pytest.mark.parametrize("value", ["none", " None ", "NONE"])
+def test_none_reasoning_format_omits_the_field(settings, tmp_path, value):
+    s = settings.model_copy(update={"groq_reasoning_format": value})
+    assert all("reasoning_format" not in p for p in _collect_payloads(s, tmp_path))
 
 
 def test_think_blocks_are_stripped_before_parsing(settings, tmp_path):

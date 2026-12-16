@@ -15,12 +15,13 @@ from dataclasses import dataclass
 import httpx
 from PIL import Image, ImageDraw
 
-from .ai_service import GROQ_CHAT_URL, JINA_EMBED_URL, JINA_RERANK_URL, AIService, AIServiceError
+from .ai_service import GROQ_CHAT_URL, JINA_EMBED_URL, JINA_RERANK_URL, AIService, AIServiceError, strip_reasoning
 from .config import Settings, get_settings
 
 GROQ_MODELS_URL = GROQ_CHAT_URL.removesuffix("/chat/completions") + "/models"
 VISION_HINTS = ("vision", "scout", "maverick", "qwen", "llava", "gemma", "vl")
 VISION_NAME = "Groq vision (3 images, JSON)"
+TEXT_CALL_NAME = "Groq text model call"
 
 
 @dataclass
@@ -82,7 +83,7 @@ def _check_vision(settings: Settings, http: httpx.Client, headers: dict, model_i
             "model": model,
             "temperature": 0,
             "max_tokens": 100,
-            **({"reasoning_format": settings.groq_reasoning_format} if settings.groq_reasoning_format else {}),
+            **({"reasoning_format": fmt} if (fmt := settings.reasoning_format_value) else {}),
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": content}],
         },
@@ -97,6 +98,36 @@ def _check_vision(settings: Settings, http: httpx.Client, headers: dict, model_i
     except (ValueError, KeyError, IndexError, TypeError):
         return CheckResult(VISION_NAME, False, f"{model}: reply was not valid JSON." + hint)
     return CheckResult(VISION_NAME, True, f"{model} accepted 3 images and returned JSON")
+
+
+def _check_text_call(settings: Settings, http: httpx.Client, headers: dict) -> CheckResult:
+    """One tiny chat call to the text model, without reasoning_format (as the query rewrite sends it)."""
+    model = settings.groq_text_model
+    response = http.post(
+        GROQ_CHAT_URL,
+        headers=headers,
+        json={
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 400,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "user", "content": 'Reply with this JSON only: {"ok": true}'}],
+        },
+    )
+    if response.status_code != 200:
+        return CheckResult(TEXT_CALL_NAME, False, f"{model}: HTTP {response.status_code}: {_error_detail(response)}")
+    try:
+        choice = response.json()["choices"][0]
+        content = choice["message"]["content"]
+        content = strip_reasoning(content).strip() if isinstance(content, str) else ""
+        finished = choice.get("finish_reason")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return CheckResult(TEXT_CALL_NAME, False, f"{model}: unexpected response shape")
+    if not content or finished == "length":
+        return CheckResult(
+            TEXT_CALL_NAME, False, f"{model}: the reply was empty or cut off (raise max_tokens or pick another model)"
+        )
+    return CheckResult(TEXT_CALL_NAME, True, f"{model} replied")
 
 
 def _check_jina(settings: Settings, http: httpx.Client) -> list[CheckResult]:
@@ -159,6 +190,10 @@ def check_models(settings: Settings, http: httpx.Client) -> list[CheckResult]:
                         "Groq text model", text in ids, f"{text} {'is listed' if text in ids else 'is not listed'}"
                     )
                 )
+                try:
+                    results.append(_check_text_call(settings, http, headers))
+                except httpx.HTTPError as exc:
+                    results.append(CheckResult(TEXT_CALL_NAME, False, f"{text}: {exc}"))
                 try:
                     results.append(_check_vision(settings, http, headers, ids))
                 except httpx.HTTPError as exc:

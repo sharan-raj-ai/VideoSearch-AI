@@ -325,10 +325,12 @@ class AIService:
         self._count(counter)
         return response.json()
 
-    def _chat_extras(self, max_tokens: int) -> dict:
+    def _chat_extras(self, max_tokens: int, vision: bool) -> dict:
+        """max_tokens, plus reasoning_format on vision-model calls only (the text model may reject it)."""
         extras: dict = {"max_tokens": max_tokens}
-        if self.settings.groq_reasoning_format:
-            extras["reasoning_format"] = self.settings.groq_reasoning_format
+        fmt = self.settings.reasoning_format_value
+        if vision and fmt:
+            extras["reasoning_format"] = fmt
         return extras
 
     @staticmethod
@@ -359,7 +361,7 @@ class AIService:
             "model": self.settings.groq_vision_model,
             "messages": [{"role": "user", "content": parts}],
             "temperature": 0,
-            **self._chat_extras(200),
+            **self._chat_extras(400, vision=True),
         }
         text = self._chat_content(payload, "groq_vision").strip()
         if not text:
@@ -373,7 +375,7 @@ class AIService:
             "messages": [{"role": "user", "content": REWRITE_PROMPT.format(query=query)}],
             "response_format": {"type": "json_object"},
             "temperature": 0.3,
-            **self._chat_extras(200),
+            **self._chat_extras(400, vision=False),
         }
         try:
             data = json.loads(self._chat_content(payload, "groq_text"))
@@ -404,7 +406,7 @@ class AIService:
             "messages": [{"role": "user", "content": parts}],
             "response_format": {"type": "json_object"},
             "temperature": 0,
-            **self._chat_extras(400),
+            **self._chat_extras(800, vision=True),
         }
         return self._chat_content(payload, "groq_vision")
 
