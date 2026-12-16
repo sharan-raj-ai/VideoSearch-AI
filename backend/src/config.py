@@ -34,6 +34,13 @@ class Settings(BaseSettings):
             "Set to 'none' to not send it (an empty value falls back to the default)"
         ),
     )
+    groq_vision_reasoning_effort: str = Field(
+        default="none",
+        description=(
+            "Sent as reasoning_effort on the vision-model calls; 'none' turns thinking off on Qwen3 models. "
+            "Set to 'omit' to not send it"
+        ),
+    )
 
     # --- Pipeline behaviour ---
     analysis_fps: float = Field(default=2.0, gt=0, le=5, description="Frames sampled per second for event analysis")
@@ -94,6 +101,12 @@ class Settings(BaseSettings):
         """The reasoning_format to send on vision calls, or None when set to 'none'."""
         value = self.groq_reasoning_format.strip()
         return None if not value or value.lower() == "none" else value.lower()
+
+    @property
+    def reasoning_effort_value(self) -> str | None:
+        """The reasoning_effort to send on vision calls, or None when set to 'omit'."""
+        value = self.groq_vision_reasoning_effort.strip()
+        return None if not value or value.lower() == "omit" else value.lower()
 
     def _dir(self, name: str) -> Path:
         path = self.data_dir / name

@@ -478,3 +478,59 @@ def test_describe_stores_only_the_sentence_after_think(settings, tmp_path):
     unterminated = make_service(settings, lambda r: _chat_reply("<think>endless reasoning"))
     with pytest.raises(AIServiceError):
         unterminated.describe_window(_frame_files(tmp_path, 1))
+
+
+# ---------- reasoning_effort and empty-reply retry ----------
+
+
+def test_default_vision_payloads_send_reasoning_effort_none(settings, tmp_path):
+    describe, rewrite, verify = _collect_payloads(settings, tmp_path)
+    assert describe["reasoning_effort"] == "none"
+    assert verify["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in rewrite
+
+
+@pytest.mark.parametrize("value", ["omit", " OMIT ", "Omit"])
+def test_omit_reasoning_effort_removes_the_field(settings, tmp_path, value):
+    s = settings.model_copy(update={"groq_vision_reasoning_effort": value})
+    assert all("reasoning_effort" not in p for p in _collect_payloads(s, tmp_path))
+
+
+def _scripted(replies, seen):
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return replies[min(len(seen), len(replies)) - 1]
+
+    return handler
+
+
+def test_empty_describe_reply_retries_with_bigger_budget(settings, tmp_path):
+    seen = []
+    service = make_service(settings, _scripted([_chat_reply(""), _chat_reply("A person waves.")], seen))
+    assert service.describe_window(_frame_files(tmp_path, 1)) == "A person waves."
+    assert [p["max_tokens"] for p in seen] == [400, 1200]
+
+
+def test_two_empty_describe_replies_still_raise(settings, tmp_path):
+    seen = []
+    service = make_service(settings, _scripted([_chat_reply("")], seen))
+    with pytest.raises(AIServiceError):
+        service.describe_window(_frame_files(tmp_path, 1))
+    assert len(seen) == 2
+
+
+def test_finish_reason_length_triggers_describe_retry(settings, tmp_path):
+    seen = []
+    truncated = httpx.Response(200, json={"choices": [{"message": {"content": "A per"}, "finish_reason": "length"}]})
+    service = make_service(settings, _scripted([truncated, _chat_reply("A person waves.")], seen))
+    assert service.describe_window(_frame_files(tmp_path, 1)) == "A person waves."
+    assert [p["max_tokens"] for p in seen] == [400, 1200]
+
+
+def test_verify_retries_once_on_empty_reply(settings, tmp_path):
+    seen = []
+    sheet = tmp_path / "s.jpg"
+    sheet.write_bytes(b"\xff\xd8sheet")
+    service = make_service(settings, _scripted([_chat_reply(""), _chat_reply('{"verdicts": []}')], seen))
+    assert service.verify("door", [str(sheet)]) == '{"verdicts": []}'
+    assert [p["max_tokens"] for p in seen] == [800, 1600]

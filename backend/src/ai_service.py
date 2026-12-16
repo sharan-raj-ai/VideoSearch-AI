@@ -104,6 +104,8 @@ DESCRIBE_PROMPT = (
     "These images are consecutive frames from a video clip, in time order. Describe what happens in "
     "one or two plain sentences: who or what is visible, what they do, and any change such as a door "
     "opening, an object being moved, a person entering or leaving. Mention visible text. "
+    "If someone touches, covers, moves or grabs the camera itself, or the view is blocked, shaken "
+    "or goes dark, say so explicitly. "
     "Do not guess beyond what is visible. Answer with the description only."
 )
 
@@ -326,11 +328,14 @@ class AIService:
         return response.json()
 
     def _chat_extras(self, max_tokens: int, vision: bool) -> dict:
-        """max_tokens, plus reasoning_format on vision-model calls only (the text model may reject it)."""
+        """max_tokens, plus reasoning_format/effort on vision-model calls only (the text model may reject them)."""
         extras: dict = {"max_tokens": max_tokens}
         fmt = self.settings.reasoning_format_value
         if vision and fmt:
             extras["reasoning_format"] = fmt
+        effort = self.settings.reasoning_effort_value
+        if vision and effort:
+            extras["reasoning_effort"] = effort
         return extras
 
     @staticmethod
@@ -339,6 +344,21 @@ class AIService:
         return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
 
     def _chat_content(self, payload: dict, counter: str) -> str:
+        return self._chat_reply(payload, counter)[0]
+
+    def _chat_content_retry(self, payload: dict, counter: str, retry_tokens: int) -> str:
+        """Like `_chat_content`, but one retry with a bigger budget if the reply is empty or cut off."""
+        text, finish = self._chat_reply(payload, counter)
+        if text and finish != "length":
+            return text
+        logger.warning(
+            "Vision reply empty or truncated (finish_reason={}); retrying with max_tokens={}", finish, retry_tokens
+        )
+        text, _ = self._chat_reply({**payload, "max_tokens": retry_tokens}, counter)
+        return text
+
+    def _chat_reply(self, payload: dict, counter: str) -> tuple[str, str | None]:
+        """The reply text (reasoning stripped) and the choice's finish_reason."""
         try:
             body = self._chat(payload, counter)
         except httpx.HTTPError as exc:
@@ -347,7 +367,8 @@ class AIService:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise AIServiceError("Groq chat returned an unexpected response") from exc
-        return strip_reasoning(content) if isinstance(content, str) else ""
+        finish = body["choices"][0].get("finish_reason")
+        return (strip_reasoning(content) if isinstance(content, str) else ""), finish
 
     def describe_window(self, frames: list[tuple[float, str]]) -> str:
         """Describe an event window from up to 3 `(time, image_path)` frames."""
@@ -363,7 +384,7 @@ class AIService:
             "temperature": 0,
             **self._chat_extras(400, vision=True),
         }
-        text = self._chat_content(payload, "groq_vision").strip()
+        text = self._chat_content_retry(payload, "groq_vision", 1200).strip()
         if not text:
             raise AIServiceError("Groq vision returned an empty description")
         return text
@@ -408,7 +429,7 @@ class AIService:
             "temperature": 0,
             **self._chat_extras(800, vision=True),
         }
-        return self._chat_content(payload, "groq_vision")
+        return self._chat_content_retry(payload, "groq_vision", 1600)
 
 
 _service: AIService | None = None

@@ -84,11 +84,14 @@ def _check_vision(settings: Settings, http: httpx.Client, headers: dict, model_i
             "temperature": 0,
             "max_tokens": 400,
             **({"reasoning_format": fmt} if (fmt := settings.reasoning_format_value) else {}),
+            **({"reasoning_effort": eff} if (eff := settings.reasoning_effort_value) else {}),
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": content}],
         },
     )
     if response.status_code != 200:
+        if response.status_code == 400:
+            hint += " If it rejects reasoning_effort, set GROQ_VISION_REASONING_EFFORT=omit."
         return CheckResult(
             VISION_NAME, False, f"{model}: HTTP {response.status_code}: {_error_detail(response)}." + hint
         )

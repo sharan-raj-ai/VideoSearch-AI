@@ -141,7 +141,7 @@ The tests use an in-memory Qdrant, a deterministic fake AI provider, synthetic v
 
 ## Configuration
 
-Everything is set through environment variables. See [`backend/.env.example`](backend/.env.example). Model names are configurable, so if a provider renames a model you can update it there. Blank values in `.env` fall back to the defaults. `GROQ_REASONING_FORMAT` (default `hidden`) is sent only on the vision-model calls (describe and double-check) so reasoning models keep their `<think>` text out of the reply; set it to `none` if your vision model rejects the field (`python -m src.doctor` shows this). Any leftover `<think>` blocks are stripped anyway.
+Everything is set through environment variables. See [`backend/.env.example`](backend/.env.example). Model names are configurable, so if a provider renames a model you can update it there. Blank values in `.env` fall back to the defaults. `GROQ_REASONING_FORMAT` (default `hidden`) is sent only on the vision-model calls (describe and double-check) so reasoning models keep their `<think>` text out of the reply; set it to `none` if your vision model rejects the field (`python -m src.doctor` shows this). Any leftover `<think>` blocks are stripped anyway. `GROQ_VISION_REASONING_EFFORT` (default `none`) turns thinking off on the vision model so replies are not left empty; set it to `omit` if `python -m src.doctor` says the vision model rejects it.
 
 ## Project layout
 

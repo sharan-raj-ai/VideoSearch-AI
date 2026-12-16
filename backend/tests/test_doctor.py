@@ -61,6 +61,7 @@ def test_vision_request_has_three_images_and_json_mode():
     assert sum(1 for p in content if p["type"] == "image_url") == 3
     assert seen["response_format"] == {"type": "json_object"}
     assert seen["reasoning_format"] == "hidden"
+    assert seen["reasoning_effort"] == "none"
     assert seen["max_tokens"] == 400
 
 
@@ -78,6 +79,7 @@ def test_vision_400_reports_detail():
     results = doctor.check_models(_settings(), _client(lambda r: httpx.Response(400, json={"error": {"message": msg}})))
     vision = next(r for r in results if "vision" in r.name.lower())
     assert not vision.ok and msg in vision.detail
+    assert "GROQ_VISION_REASONING_EFFORT=omit" in vision.detail
 
 
 def test_vision_unparseable_json_fails():
