@@ -187,6 +187,7 @@ def test_delete_removes_frames_dir(tmp_path, settings, db, ai):
     main.app.dependency_overrides[main.get_settings] = lambda: settings
     main.app.dependency_overrides[main.vector_db_dep] = lambda: db
     main.app.dependency_overrides[main.job_queue_dep] = lambda: queue
+    main.app.dependency_overrides[main.answer_cache_dep] = lambda: MagicMock()
     try:
         assert TestClient(main.app).delete(f"/video/{EVENT_VIDEO}").status_code == 200
     finally:
