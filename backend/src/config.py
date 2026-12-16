@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     def reasoning_format_value(self) -> str | None:
         """The reasoning_format to send on vision calls, or None when set to 'none'."""
         value = self.groq_reasoning_format.strip()
-        return None if not value or value.lower() == "none" else value
+        return None if not value or value.lower() == "none" else value.lower()
 
     def _dir(self, name: str) -> Path:
         path = self.data_dir / name

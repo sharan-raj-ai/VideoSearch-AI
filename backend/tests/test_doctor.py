@@ -61,6 +61,7 @@ def test_vision_request_has_three_images_and_json_mode():
     assert sum(1 for p in content if p["type"] == "image_url") == 3
     assert seen["response_format"] == {"type": "json_object"}
     assert seen["reasoning_format"] == "hidden"
+    assert seen["max_tokens"] == 400
 
 
 def test_vision_404_names_model():

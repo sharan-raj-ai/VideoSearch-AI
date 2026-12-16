@@ -82,7 +82,7 @@ def _check_vision(settings: Settings, http: httpx.Client, headers: dict, model_i
         json={
             "model": model,
             "temperature": 0,
-            "max_tokens": 100,
+            "max_tokens": 400,
             **({"reasoning_format": fmt} if (fmt := settings.reasoning_format_value) else {}),
             "response_format": {"type": "json_object"},
             "messages": [{"role": "user", "content": content}],

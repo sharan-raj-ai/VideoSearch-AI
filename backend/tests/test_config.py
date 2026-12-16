@@ -20,3 +20,7 @@ def test_reasoning_format_value_rule():
 def test_empty_reasoning_format_env_means_default(monkeypatch):
     monkeypatch.setenv("GROQ_REASONING_FORMAT", "")
     assert Settings(_env_file=None).groq_reasoning_format == "hidden"
+
+
+def test_reasoning_format_value_is_lowercased():
+    assert Settings(_env_file=None, groq_reasoning_format=" Hidden ").reasoning_format_value == "hidden"
